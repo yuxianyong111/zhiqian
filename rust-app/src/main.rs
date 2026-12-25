@@ -1,26 +1,31 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod assets;
 mod clock;
 mod diff;
+mod markdown;
 mod single_instance;
 mod storage;
+mod tray;
 
 use diff::{changed_count, diff_lines, DiffKind, DiffLine};
 use eframe::egui;
 use egui::{
-    text::{LayoutJob, TextFormat},
-    Align, Align2, CentralPanel, Color32, Context, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Galley, Id, LayerId, Layout, Margin, Order, Pos2, Rect, RichText,
+    text::{CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
+    Align, Align2, CentralPanel, Color32, Context, CornerRadius, Event, FontData, FontDefinitions,
+    FontFamily, FontId, Frame, Galley, Id, Key, LayerId, Layout, Margin, Order, Pos2, Rect, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions,
     TextureWrapMode, Ui, Vec2, ViewportCommand, WindowLevel,
 };
+use markdown::{Align as MdAlign, Block, BlockKind};
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use storage::{
     count_tasks, display_title, folder_of, set_title_in_content, stem_of, toggle_task_in_content,
-    ExternalState, HistoryEntry, Note, Settings, Storage, TrashEntry,
+    ExternalState, HistoryEntry, Note, Settings, Storage, TrashEntry, CONTENT_WIDTH_CHOICES,
+    FONT_SIZE_CHOICES, LINE_HEIGHT_CHOICES, LINE_LABELS, TIER_LABELS, WIDTH_LABELS,
 };
 
 // 五套主题配色，取自 EastNexus-Dev/smartisan-notes 的 CSS 变量
@@ -149,26 +154,35 @@ fn theme_at(i: usize) -> &'static Theme {
     &THEMES[i.min(THEMES.len() - 1)]
 }
 
-/// Push the current palette into egui's own visuals so widgets, dialogs and
-/// especially text-selection highlights stay readable in every theme.
+/// Push the current palette into egui's own visuals (widgets, dialogs,
+/// selection highlight) and unify dialog spacing / corners / button sizes.
 fn apply_visuals(ctx: &Context, t: &Theme) {
     let mut v = if t.is_dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = t.bg;
     v.window_fill = t.surface;
-    v.window_stroke = Stroke::new(1.0, t.outline);
-    v.window_corner_radius = CornerRadius::same(8);
+    v.window_stroke = Stroke::new(1.0_f32, t.outline);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(if t.is_dark { 140 } else { 44 }),
+    };
+    v.window_shadow = shadow;
+    v.popup_shadow = shadow;
     v.extreme_bg_color = t.bg;
     v.faint_bg_color = t.surface_variant;
     v.hyperlink_color = t.accent;
     // 选中文字：用主色的浅透明底 + 原文字色，避免 egui 默认深青底配深色字看不清
     v.selection.bg_fill = if t.is_dark { rgba(t.primary, 90) } else { rgba(t.primary, 120) };
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, t.accent);
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.surface;
     w.noninteractive.weak_bg_fill = t.surface;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, t.outline);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, t.on_bg);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.outline);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.on_bg);
     for (widget, fill, stroke) in [
         (&mut w.inactive, t.surface_variant, t.outline),
         (&mut w.hovered, rgba(t.primary, 46), t.accent),
@@ -177,10 +191,19 @@ fn apply_visuals(ctx: &Context, t: &Theme) {
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0, stroke);
-        widget.fg_stroke = Stroke::new(1.0, t.on_bg);
+        widget.bg_stroke = Stroke::new(1.0_f32, stroke);
+        widget.fg_stroke = Stroke::new(1.0_f32, t.on_bg);
     }
     ctx.set_visuals(v);
+    // 统一的对话框内边距、圆角按钮尺寸与标题字体
+    ctx.style_mut(|s| {
+        s.spacing.window_margin = Margin::same(18);
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.interact_size = Vec2::new(40.0, 30.0);
+        s.text_styles
+            .insert(egui::TextStyle::Heading, FontId::new(17.0, FontFamily::Name("kai".into())));
+    });
 }
 
 fn rgba(c: Color32, a: u8) -> Color32 {
@@ -194,9 +217,12 @@ fn setup_fonts(ctx: &Context) {
 fn build_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let load = |p: &str| fs::read(p).ok().map(FontData::from_owned);
+
+    // 楷体：标题与引用；缺字体时回退到雅黑 / 内置拉丁字体，避免 Name 字体族不存在
+    let mut kai_list: Vec<String> = Vec::new();
     if let Some(d) = load("C:/Windows/Fonts/simkai.ttf") {
         fonts.font_data.insert("kai".into(), Arc::new(d));
-        fonts.families.insert(FontFamily::Name("kai".into()), vec!["kai".into(), "yahei".into()]);
+        kai_list.push("kai".into());
     }
     let mut has_yahei = false;
     if let Some(d) = load("C:/Windows/Fonts/msyh.ttc").or_else(|| load("C:/Windows/Fonts/simhei.ttf")) {
@@ -204,12 +230,30 @@ fn build_fonts() -> FontDefinitions {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "yahei".into());
         has_yahei = true;
     }
+    if has_yahei {
+        kai_list.push("yahei".into());
+    }
+    kai_list.push("Ubuntu-Light".into());
+    fonts.families.insert(FontFamily::Name("kai".into()), kai_list);
+
+    // 粗体：行内 **强调** 与表头；读屏时层次更清楚
+    let mut bold_list: Vec<String> = Vec::new();
+    if let Some(d) = load("C:/Windows/Fonts/msyhbd.ttc") {
+        fonts.font_data.insert("yahei_bold".into(), Arc::new(d));
+        bold_list.push("yahei_bold".into());
+    }
+    if has_yahei {
+        bold_list.push("yahei".into());
+    }
+    bold_list.push("Ubuntu-Light".into());
+    fonts.families.insert(FontFamily::Name("bold".into()), bold_list);
+
     let mono = fonts.families.get_mut(&FontFamily::Monospace).unwrap();
     if let Some(d) = load("C:/Windows/Fonts/consola.ttf") {
         fonts.font_data.insert("consola".into(), Arc::new(d));
         mono.insert(0, "consola".into());
     }
-    // 等宽字体不含中文字形：把雅黑挂到等宽字体族的末尾兜底，避免差异预览中的中文变成方框
+    // 等宽字体不含中文字形：把雅黑挂到等宽字体族的末尾兜底，避免差异预览/行内代码中的中文变成方框
     if has_yahei {
         mono.push("yahei".into());
     }
@@ -224,6 +268,10 @@ fn monospace_family_has_cjk_fallback() {
     if fonts.font_data.contains_key("yahei") {
         let mono = fonts.families.get(&FontFamily::Monospace).expect("monospace family");
         assert_eq!(mono.last().map(String::as_str), Some("yahei"));
+        let kai = fonts.families.get(&FontFamily::Name("kai".into())).expect("kai family");
+        assert_eq!(kai.last().map(String::as_str), Some("Ubuntu-Light"));
+        let bold = fonts.families.get(&FontFamily::Name("bold".into())).expect("bold family");
+        assert!(!bold.is_empty());
     }
 }
 
@@ -245,54 +293,220 @@ fn kai(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("kai".into()))
 }
 
-fn push_inline(job: &mut LayoutJob, s: &str, fmt: TextFormat, base: FontId, mono: FontId, t: &Theme) {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if s[i..].starts_with("**") {
-            if let Some(end) = s[i + 2..].find("**") {
-                job.append(&s[i + 2..i + 2 + end], 0.0, TextFormat { font_id: base.clone(), color: t.on_bg, ..fmt.clone() });
-                i += 4 + end;
-                continue;
-            }
-        }
-        if bytes[i] == b'`' {
-            if let Some(end) = s[i + 1..].find('`') {
-                job.append(&s[i + 1..i + 1 + end], 0.0, TextFormat {
-                    font_id: mono.clone(),
-                    color: t.accent,
-                    background: rgba(t.on_bg, 26),
-                    ..fmt.clone()
-                });
-                i += 2 + end;
-                continue;
-            }
-        }
-        if bytes[i] == b'*' {
-            if let Some(end) = s[i + 1..].find('*') {
-                job.append(&s[i + 1..i + 1 + end], 0.0, TextFormat {
-                    font_id: kai(base.size),
-                    color: t.on_surface_variant,
-                    ..fmt.clone()
-                });
-                i += 2 + end;
-                continue;
-            }
-        }
-        let next = i + 1;
-        let ch = s[i..].chars().next().unwrap();
-        let end = i + ch.len_utf8();
-        let _ = next;
-        job.append(&s[i..end], 0.0, fmt.clone());
-        i = end;
-    }
-    let _ = bytes;
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-fn md_galley(ctx: &Context, text: &str, wrap_width: f32, base_size: f32, hide_h1: bool, t: &Theme) -> Arc<Galley> {
+fn find_highlight(t: &Theme) -> Color32 {
+    if t.is_dark {
+        rgba(t.primary, 110)
+    } else {
+        rgba(t.primary, 135)
+    }
+}
+
+/// Parse `[label](url)` or `[label](<url with (parens)>)` at the start of `s`.
+/// Returns (label, url, consumed byte length).
+fn parse_md_link(s: &str) -> Option<(String, String, usize)> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let close_br = s.find("](")?;
+    if close_br == 0 {
+        return None;
+    }
+    let label = &s[1..close_br];
+    if label.contains('\n') {
+        return None;
+    }
+    let rest = &s[close_br + 2..];
+    let (url, par_end) = if let Some(after_angle) = rest.strip_prefix('<') {
+        let close = after_angle.find('>')?;
+        let after = after_angle[close + 1..].strip_prefix(')')?;
+        (&after_angle[..close], rest.len() - after.len())
+    } else {
+        let close = rest.find(')')?;
+        (&rest[..close], close + 1)
+    };
+    if url.is_empty() || url.contains('\n') || url.contains(' ') {
+        return None;
+    }
+    Some((label.to_string(), url.to_string(), close_br + 2 + par_end))
+}
+
+/// Inline Markdown styling shared by the editor and the reading view.
+///
+/// In editor mode (`compact_links == false`) every source character is emitted
+/// (markers are only dimmed) so the resulting galley's text equals the note
+/// content byte-for-byte — TextEdit cursor/selection offsets stay correct.
+/// In the reading view markers are dropped and links show only their label.
+fn push_inline(
+    job: &mut LayoutJob,
+    s: &str,
+    fmt: TextFormat,
+    base: FontId,
+    mono: FontId,
+    compact_links: bool,
+    t: &Theme,
+) {
+    let marker_fmt = TextFormat {
+        font_id: base.clone(),
+        color: rgba(t.date_text, 190),
+        ..fmt.clone()
+    };
+    let mut i = 0usize;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("**") {
+            if let Some(end) = rest[2..].find("**") {
+                let inner = &rest[2..2 + end];
+                let mut bf = fmt.clone();
+                bf.font_id = bold(base.size);
+                if compact_links {
+                    job.append(inner, 0.0, bf);
+                } else {
+                    job.append("**", 0.0, marker_fmt.clone());
+                    job.append(inner, 0.0, bf);
+                    job.append("**", 0.0, marker_fmt.clone());
+                }
+                i += 2 + end + 2;
+                continue;
+            }
+        }
+        if rest.starts_with('`') {
+            if let Some(end) = rest[1..].find('`') {
+                let inner = &rest[1..1 + end];
+                let cf = TextFormat {
+                    font_id: mono.clone(),
+                    color: t.accent,
+                    background: rgba(t.on_bg, 20),
+                    ..fmt.clone()
+                };
+                if compact_links {
+                    if !inner.is_empty() {
+                        job.append(inner, 0.0, cf);
+                    }
+                } else {
+                    job.append("`", 0.0, marker_fmt.clone());
+                    job.append(inner, 0.0, cf);
+                    job.append("`", 0.0, marker_fmt.clone());
+                }
+                i += 2 + end;
+                continue;
+            }
+        }
+        if rest.starts_with('[') {
+            if let Some((label, url, consumed)) = parse_md_link(rest) {
+                let mut lf = fmt.clone();
+                lf.font_id = base.clone();
+                lf.color = t.accent;
+                lf.underline = Stroke::new(1.0_f32, rgba(t.accent, 130));
+                if compact_links {
+                    job.append(&label, 0.0, lf);
+                } else {
+                    job.append("[", 0.0, marker_fmt.clone());
+                    job.append(&label, 0.0, lf);
+                    job.append("](", 0.0, marker_fmt.clone());
+                    let mut uf = fmt.clone();
+                    uf.color = t.date_text;
+                    job.append(&url, 0.0, uf);
+                    job.append(")", 0.0, marker_fmt.clone());
+                }
+                i += consumed;
+                continue;
+            }
+        }
+        if rest.starts_with('*') && !rest.starts_with("**") {
+            if let Some(end) = rest[1..].find('*') {
+                let inner = &rest[1..1 + end];
+                if !inner.is_empty() && !inner.starts_with(' ') {
+                    let mut itf = fmt.clone();
+                    itf.font_id = kai(base.size);
+                    let mut kf = itf.clone();
+                    kf.font_id = kai(base.size);
+                    if compact_links {
+                        job.append(inner, 0.0, itf);
+                    } else {
+                        job.append("*", 0.0, marker_fmt.clone());
+                        job.append(inner, 0.0, itf);
+                        job.append("*", 0.0, marker_fmt.clone());
+                    }
+                    i += 2 + end;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        job.append(&rest[..ch.len_utf8()], 0.0, fmt.clone());
+        i += ch.len_utf8();
+    }
+}
+
+/// Re-split a layout job's sections so every `query` occurrence gets `bg`.
+/// Works on the galley's own text, so it is safe for both editor and read views.
+fn highlight_job(job: &mut LayoutJob, query: &str, bg: Color32) {
+    if query.is_empty() || job.sections.is_empty() {
+        return;
+    }
+    let matches = markdown::find_matches(&job.text, query);
+    if matches.is_empty() {
+        return;
+    }
+    let mut out: Vec<LayoutSection> = Vec::with_capacity(job.sections.len() + matches.len() * 2);
+    for sec in job.sections.drain(..) {
+        let s = sec.byte_range.start;
+        let e = sec.byte_range.end;
+        let mut cursor = s;
+        for &(ms, me) in &matches {
+            if me <= s || ms >= e {
+                continue;
+            }
+            let a = ms.max(s);
+            let b = me.min(e);
+            if a > cursor {
+                out.push(LayoutSection {
+                    leading_space: sec.leading_space,
+                    byte_range: cursor..a,
+                    format: sec.format.clone(),
+                });
+            }
+            let mut fmt = sec.format.clone();
+            fmt.background = bg;
+            out.push(LayoutSection { leading_space: 0.0, byte_range: a..b, format: fmt });
+            cursor = b;
+        }
+        if cursor < e {
+            out.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: cursor..e,
+                format: sec.format.clone(),
+            });
+        }
+    }
+    job.sections = out;
+}
+
+#[derive(Clone, Copy)]
+struct MdStyle {
+    base: f32,
+    line_mul: f32,
+}
+
+/// Editor-mode Markdown layout. Every source character is preserved in the
+/// job (markers are dimmed/invisible but keep their width) so egui's cursor,
+/// selection and undo logic line up with the raw `.md` text.
+fn md_galley(
+    ctx: &Context,
+    text: &str,
+    wrap_width: f32,
+    style: MdStyle,
+    query: &str,
+    t: &Theme,
+) -> Arc<Galley> {
+    let base_size = style.base;
     let mut job = LayoutJob::default();
     let base = FontId::proportional(base_size);
-    let mono = FontId::monospace(base_size * 0.84);
+    let mono = FontId::monospace(base_size * 0.86);
     let mut in_code = false;
     let mut first = true;
     for line in text.split_inclusive('\n') {
@@ -301,12 +515,12 @@ fn md_galley(ctx: &Context, text: &str, wrap_width: f32, base_size: f32, hide_h1
         let mut fmt = TextFormat {
             font_id: base.clone(),
             color: t.on_bg,
-            line_height: Some(base_size * 2.0),
+            line_height: Some(base_size * style.line_mul),
             ..Default::default()
         };
         if first {
             first = false;
-            if hide_h1 && raw.starts_with("# ") {
+            if raw.starts_with("# ") {
                 let hidden = TextFormat {
                     font_id: base.clone(),
                     color: Color32::TRANSPARENT,
@@ -314,7 +528,9 @@ fn md_galley(ctx: &Context, text: &str, wrap_width: f32, base_size: f32, hide_h1
                     ..Default::default()
                 };
                 job.append(raw, 0.0, hidden.clone());
-                if nl { job.append("\n", 0.0, hidden); }
+                if nl {
+                    job.append("\n", 0.0, hidden);
+                }
                 continue;
             }
         }
@@ -322,23 +538,31 @@ fn md_galley(ctx: &Context, text: &str, wrap_width: f32, base_size: f32, hide_h1
             in_code = !in_code;
             fmt.font_id = mono.clone();
             fmt.color = t.date_text;
-            fmt.background = rgba(t.on_bg, 20);
+            fmt.line_height = Some(base_size * style.line_mul * 0.82);
+            fmt.background = rgba(t.on_bg, 10);
             job.append(raw, 0.0, fmt.clone());
-            if nl { job.append("\n", 0.0, fmt); }
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
         if in_code {
             fmt.font_id = mono.clone();
             fmt.color = t.on_surface;
-            fmt.background = rgba(t.on_bg, 20);
+            fmt.line_height = Some(base_size * style.line_mul * 0.92);
+            fmt.background = rgba(t.on_bg, 16);
             job.append(raw, 0.0, fmt.clone());
-            if nl { job.append("\n", 0.0, fmt); }
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
         if raw.trim() == "---" {
             fmt.color = Color32::TRANSPARENT;
             job.append(raw, 0.0, fmt.clone());
-            if nl { job.append("\n", 0.0, fmt); }
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
         let mut head = None;
@@ -349,69 +573,191 @@ fn md_galley(ctx: &Context, text: &str, wrap_width: f32, base_size: f32, hide_h1
             }
         }
         if let Some((level, plen)) = head {
-            let size = match level { 1 => 26.0, 2 => 21.0, _ => 17.0 };
+            let size = match level {
+                1 => base_size * 1.62,
+                2 => base_size * 1.34,
+                _ => base_size * 1.12,
+            };
             let title_font = kai(size);
             job.append(&raw[..plen], 0.0, TextFormat {
                 font_id: FontId::proportional(base_size * 0.8),
-                color: rgba(t.accent, 90),
-                line_height: Some(size * 1.6),
+                color: rgba(t.accent, 110),
+                line_height: Some(size * 1.42),
                 ..Default::default()
             });
-            push_inline(&mut job, &raw[plen..], TextFormat {
-                font_id: title_font,
-                color: if level == 3 { t.accent } else { t.on_bg },
-                line_height: Some(size * 1.6),
-                ..Default::default()
-            }, FontId::new(size, FontFamily::Proportional), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
+            push_inline(
+                &mut job,
+                &raw[plen..],
+                TextFormat {
+                    font_id: title_font,
+                    color: if level == 3 { t.accent } else { t.on_bg },
+                    line_height: Some(size * 1.42),
+                    ..Default::default()
+                },
+                FontId::new(size, FontFamily::Proportional),
+                mono.clone(),
+                false,
+                t,
+            );
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
         if raw.starts_with("> ") || raw == ">" {
             let plen = if raw.starts_with("> ") { 2 } else { 1 };
             job.append(&raw[..plen], 0.0, TextFormat { color: t.accent, ..fmt.clone() });
-            push_inline(&mut job, &raw[plen..], TextFormat {
-                font_id: kai(base_size * 1.05),
-                color: t.on_surface_variant,
-                ..fmt.clone()
-            }, base.clone(), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
+            push_inline(
+                &mut job,
+                &raw[plen..],
+                TextFormat {
+                    font_id: kai(base_size * 1.02),
+                    color: t.on_surface_variant,
+                    ..fmt.clone()
+                },
+                FontId::new(base_size * 1.02, FontFamily::Proportional),
+                mono.clone(),
+                false,
+                t,
+            );
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
+        // 待办：标记字符保持透明但仍占位，真实方框由渲染阶段覆盖在 "- [ ] " 上
         if let Some(rest) = raw.strip_prefix("- [ ] ") {
-            job.append("- ", 0.0, TextFormat { color: t.date_text, ..fmt.clone() });
-            job.append("[ ] ", 0.0, TextFormat { color: rgba(t.accent, 20), ..fmt.clone() });
-            push_inline(&mut job, rest, fmt.clone(), base.clone(), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
+            let hidden = TextFormat { color: Color32::TRANSPARENT, ..fmt.clone() };
+            job.append("- [ ] ", 0.0, hidden);
+            push_inline(&mut job, rest, fmt.clone(), base.clone(), mono.clone(), false, t);
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
-        if let Some(rest) = raw.strip_prefix("- [x] ").or_else(|| raw.strip_prefix("- [X] ")) {
-            job.append("- ", 0.0, TextFormat { color: t.date_text, ..fmt.clone() });
-            job.append("[x] ", 0.0, TextFormat { color: rgba(t.accent, 20), ..fmt.clone() });
-            push_inline(&mut job, rest, TextFormat {
-                color: t.date_text,
-                strikethrough: Stroke::new(1.0, t.date_text),
-                ..fmt.clone()
-            }, base.clone(), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
+        if let Some(rest) = raw
+            .strip_prefix("- [x] ")
+            .or_else(|| raw.strip_prefix("- [X] "))
+        {
+            let hidden = TextFormat { color: Color32::TRANSPARENT, ..fmt.clone() };
+            job.append(&raw[..6], 0.0, hidden);
+            push_inline(
+                &mut job,
+                rest,
+                TextFormat {
+                    color: t.date_text,
+                    strikethrough: Stroke::new(1.0_f32, t.date_text),
+                    ..fmt.clone()
+                },
+                base.clone(),
+                mono.clone(),
+                false,
+                t,
+            );
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
-        if let Some(rest) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
+        if raw.starts_with("- ") || raw.starts_with("* ") || raw.starts_with("+ ") {
             job.append(&raw[..2], 0.0, TextFormat { color: t.accent, ..fmt.clone() });
-            push_inline(&mut job, rest, fmt.clone(), base.clone(), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
+            push_inline(&mut job, &raw[2..], fmt.clone(), base.clone(), mono.clone(), false, t);
+            if nl {
+                job.append("\n", 0.0, fmt);
+            }
             continue;
         }
-        let numbered = raw.find(". ").filter(|&i| i <= 3 && raw[..i].chars().all(|c| c.is_ascii_digit()));
-        if let Some(i) = numbered {
-            job.append(&raw[..i + 2], 0.0, TextFormat { color: t.accent, ..fmt.clone() });
-            push_inline(&mut job, &raw[i + 2..], fmt.clone(), base.clone(), mono.clone(), t);
-            if nl { job.append("\n", 0.0, fmt); }
-            continue;
+        let digits = raw.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=3).contains(&digits) {
+            let rest = &raw[digits..];
+            let sep = if rest.starts_with(". ") || rest.starts_with(") ") { 2 } else { 0 };
+            if sep == 2 {
+                job.append(&raw[..digits + 2], 0.0, TextFormat { color: t.accent, ..fmt.clone() });
+                push_inline(&mut job, &raw[digits + 2..], fmt.clone(), base.clone(), mono.clone(), false, t);
+                if nl {
+                    job.append("\n", 0.0, fmt);
+                }
+                continue;
+            }
         }
-        push_inline(&mut job, raw, fmt.clone(), base.clone(), mono.clone(), t);
-        if nl { job.append("\n", 0.0, fmt); }
+        push_inline(&mut job, raw, fmt.clone(), base.clone(), mono.clone(), false, t);
+        if nl {
+            job.append("\n", 0.0, fmt);
+        }
     }
+    highlight_job(&mut job, query, find_highlight(t));
     job.wrap.max_width = wrap_width;
+    ctx.fonts(|f| f.layout_job(job))
+}
+
+/// Build a read-only inline layout job with `compact_links` behaviour for the
+/// reading view blocks.
+#[allow(clippy::too_many_arguments)]
+fn inline_job(
+    text: &str,
+    base_font: FontId,
+    mono_size: f32,
+    line_mul: f32,
+    color: Color32,
+    compact_links: bool,
+    query: &str,
+    t: &Theme,
+) -> LayoutJob {
+    let fmt = TextFormat {
+        font_id: base_font.clone(),
+        color,
+        line_height: Some(base_font.size * line_mul),
+        ..Default::default()
+    };
+    let mut job = LayoutJob::default();
+    let mono = FontId::monospace(mono_size);
+    push_inline(&mut job, text, fmt, base_font, mono, compact_links, t);
+    if !query.is_empty() {
+        highlight_job(&mut job, query, find_highlight(t));
+    }
+    job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_galley(
+    ctx: &Context,
+    text: &str,
+    wrap: f32,
+    base_font: FontId,
+    mono_size: f32,
+    line_mul: f32,
+    color: Color32,
+    compact_links: bool,
+    query: &str,
+    t: &Theme,
+) -> Arc<Galley> {
+    let mut job = inline_job(text, base_font, mono_size, line_mul, color, compact_links, query, t);
+    job.wrap.max_width = wrap;
+    ctx.fonts(|f| f.layout_job(job))
+}
+
+fn plain_galley(
+    ctx: &Context,
+    text: &str,
+    wrap: f32,
+    font: FontId,
+    line_height: f32,
+    color: Color32,
+    query: &str,
+    t: &Theme,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(
+        text.to_string(),
+        font,
+        color,
+        wrap,
+    );
+    for sec in &mut job.sections {
+        sec.format.line_height = Some(line_height);
+    }
+    if !query.is_empty() {
+        highlight_job(&mut job, query, find_highlight(t));
+    }
     ctx.fonts(|f| f.layout_job(job))
 }
 
@@ -447,7 +793,7 @@ fn paint_paper(
         while y < rect.bottom() - 20.0 {
             painter.line_segment(
                 [pos2(rect.left() + 40.0, y), pos2(rect.right() - 40.0, y)],
-                Stroke::new(1.0, rgba(t.on_bg, 24)),
+                Stroke::new(1.0_f32, rgba(t.on_bg, 24)),
             );
             y += 36.0;
         }
@@ -479,9 +825,9 @@ fn paint_paper(
         let fold_fill = if t.is_dark { rgba(Color32::from_rgb(255, 255, 255), 26) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 160) };
         painter.add(Shape::convex_polygon(p.clone(), fold_fill, Stroke::NONE));
         let fold_line = if t.is_dark { rgba(Color32::from_rgb(255, 255, 255), 40) } else { Color32::from_rgba_unmultiplied(140, 122, 96, 55) };
-        painter.line_segment([p[0], p[1]], Stroke::new(1.0, fold_line));
+        painter.line_segment([p[0], p[1]], Stroke::new(1.0_f32, fold_line));
     }
-    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, t.outline), StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, t.outline), StrokeKind::Inside);
 }
 
 fn pos2(x: f32, y: f32) -> Pos2 {
@@ -519,6 +865,7 @@ struct RenameDialog {
 struct App {
     storage: Storage,
     notes: Vec<Note>,
+    settings: Settings,
     current: String,
     content: String,
     title_buf: String,
@@ -532,7 +879,7 @@ struct App {
     toast: Option<(String, Instant)>,
     noise: Option<TextureHandle>,
     desk_noise: Option<TextureHandle>,
-    theme_idx: usize,
+    logo: Option<TextureHandle>,
     confirm_delete_until: Option<Instant>,
     conflict: Option<Conflict>,
     history_open: bool,
@@ -543,6 +890,24 @@ struct App {
     undo_delete: Option<(TrashEntry, Instant)>,
     settings_open: bool,
     rename: Option<RenameDialog>,
+    // 回收站页面
+    trash_open: bool,
+    trash_entries: Vec<TrashEntry>,
+    trash_count: usize,
+    trash_error: Option<String>,
+    trash_confirm_delete: Option<(String, Instant)>,
+    trash_confirm_empty_until: Option<Instant>,
+    // 文内查找（Ctrl+F）
+    find_open: bool,
+    find_query: String,
+    find_focus: bool,
+    find_index: usize,
+    find_pending_scroll: bool,
+    // 编辑器焦点与光标（用于粘贴网址转 Markdown 链接）
+    editor_focus: bool,
+    editor_sel: Option<(usize, usize)>,
+    /// 从托盘/显式退出触发的关闭不受“关闭时最小化到托盘”影响
+    force_close: bool,
 }
 
 fn excerpt_md(md: &str) -> String {
@@ -588,26 +953,29 @@ impl App {
         }
         let noise = make_noise_texture(ctx, "paper_noise", 9871, 14);
         let desk_noise = make_noise_texture(ctx, "desk_noise", 12345, 20);
+        let logo = Some(ctx.load_texture("zhiqian_logo", assets::color_image(), TextureOptions::LINEAR));
         let colors = storage.load_colors();
         let notes = storage.list_notes(&colors);
-        let settings = storage.load_settings();
+        let mut settings = storage.load_settings();
+        settings.sanitize();
+        if let Some(t) = test_theme().filter(|i| *i < THEMES.len()) {
+            settings.theme = t;
+        }
+        let trash_count = storage.list_trash().len();
         let initial = notes.first().cloned();
         let mut current = String::new();
         let mut content = String::new();
         let mut title_buf = String::new();
-        let mut theme_idx = settings.theme.min(THEMES.len() - 1);
         if let Some(n) = initial {
             current = n.path.clone();
             content = n.content.clone();
             title_buf = display_title(&content, &stem_of(&current));
         }
-        if let Some(t) = test_theme().filter(|i| *i < THEMES.len()) {
-            theme_idx = t;
-        }
         let now = Instant::now();
         let mut app = Self {
             storage,
             notes,
+            settings,
             current,
             content,
             title_buf,
@@ -621,7 +989,7 @@ impl App {
             toast: None,
             noise: Some(noise),
             desk_noise: Some(desk_noise),
-            theme_idx,
+            logo,
             confirm_delete_until: None,
             conflict: None,
             history_open: false,
@@ -632,7 +1000,39 @@ impl App {
             undo_delete: None,
             settings_open: false,
             rename: None,
+            trash_open: false,
+            trash_entries: Vec::new(),
+            trash_count,
+            trash_error: None,
+            trash_confirm_delete: None,
+            trash_confirm_empty_until: None,
+            find_open: false,
+            find_query: String::new(),
+            find_focus: false,
+            find_index: 0,
+            find_pending_scroll: false,
+            editor_focus: false,
+            editor_sel: None,
+            force_close: false,
         };
+        // 无干扰截图/冒烟验证用：ZHIQIAN_TEST_VIEW=read|settings|trash|find|rename 启动时直接打开对应界面
+        if let Ok(view) = std::env::var("ZHIQIAN_TEST_VIEW") {
+            match view.trim() {
+                "read" => app.read_mode = true,
+                "settings" => app.settings_open = true,
+                "trash" => app.open_trash(),
+                "find" => {
+                    app.find_open = true;
+                    app.find_query = std::env::var("ZHIQIAN_TEST_QUERY").unwrap_or_else(|_| "数据".into());
+                    app.find_pending_scroll = true;
+                }
+                "rename" => {
+                    let p = app.current.clone();
+                    app.begin_rename(&p);
+                }
+                _ => {}
+            }
+        }
         if let Some(err) = init_error {
             app.last_error = Some(err.clone());
             app.notify(err);
@@ -641,7 +1041,7 @@ impl App {
     }
 
     fn theme(&self) -> &'static Theme {
-        theme_at(self.theme_idx)
+        theme_at(self.settings.theme)
     }
 
     fn current_note(&self) -> Option<&Note> {
@@ -820,9 +1220,23 @@ impl App {
         }
     }
 
+    fn report_close_blocked(&mut self) {
+        if self.conflict.is_some() {
+            self.notify("请先处理版本冲突再关闭");
+        } else if let Some(err) = self.last_error.clone() {
+            self.notify(format!("保存失败，已取消关闭：{}", cut(&err, 28)));
+        } else {
+            self.notify("保存失败，已取消关闭");
+        }
+    }
+
+    /// 退出（来自托盘菜单或明确退出）：保存后真正关闭窗口，忽略“关闭时最小化到托盘”。
     fn try_close(&mut self, ctx: &Context) {
         match self.flush_current() {
-            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Ok(()) => {
+                self.force_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             Err(_) => {
                 if self.conflict.is_some() {
                     self.notify("请先处理版本冲突再关闭");
@@ -832,6 +1246,20 @@ impl App {
                     self.notify("保存失败，未关闭");
                 }
             }
+        }
+    }
+
+    /// 窗口右上角的关闭按钮：开启“关闭时最小化到托盘”时只隐藏窗口。
+    fn request_close(&mut self, ctx: &Context) {
+        if self.settings.close_to_tray {
+            match self.flush_current() {
+                Ok(()) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+                Err(_) => self.report_close_blocked(),
+            }
+        } else {
+            self.try_close(ctx);
         }
     }
 
@@ -884,7 +1312,8 @@ impl App {
                     self.read_mode = false;
                 }
                 self.last_error = None;
-                self.notify("已移到回收站，可撤销");
+                self.reload_trash();
+                self.notify("已移到回收站，8 秒内可撤销");
             }
             Err(e) => {
                 self.notify(format!("删除失败：{}", cut(&e.to_string(), 40)));
@@ -907,10 +1336,25 @@ impl App {
                         self.activate_note(&n);
                     }
                 }
+                self.reload_trash();
                 self.notify("已恢复便签");
             }
             Err(e) => {
+                self.reload_trash();
                 self.notify(format!("撤销失败：{}", cut(&e.to_string(), 36)));
+            }
+        }
+    }
+
+    /// Apply a settings change and persist it; failed writes keep the new value
+    /// in memory (so the UI doesn't bounce back) and report the error.
+    fn change_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        let before = self.settings.clone();
+        f(&mut self.settings);
+        self.settings.sanitize();
+        if self.settings != before {
+            if let Err(e) = self.storage.save_settings(&self.settings) {
+                self.notify(format!("设置保存失败：{}", cut(&e.to_string(), 30)));
             }
         }
     }
@@ -920,9 +1364,127 @@ impl App {
         if i >= THEMES.len() {
             return;
         }
-        self.theme_idx = i;
-        if let Err(e) = self.storage.save_settings(&Settings { theme: i }) {
-            self.notify(format!("主题保存失败：{}", cut(&e.to_string(), 32)));
+        self.change_settings(|s| s.theme = i);
+    }
+
+    // ---------- find in note ----------
+
+    fn find_matches_now(&self) -> Vec<(usize, usize)> {
+        if !self.find_open {
+            return Vec::new();
+        }
+        markdown::find_matches(&self.content, self.find_query.trim())
+    }
+
+    fn open_find(&mut self, ctx: &Context) {
+        self.find_open = true;
+        self.find_focus = true;
+        ctx.memory_mut(|m| m.request_focus(Id::new("find_input")));
+    }
+
+    fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_focus = false;
+        self.find_query.clear();
+        self.find_index = 0;
+        self.find_pending_scroll = false;
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        let n = self.find_matches_now().len();
+        if n == 0 {
+            self.find_index = 0;
+            return;
+        }
+        self.find_index = if forward {
+            (self.find_index + 1) % n
+        } else {
+            (self.find_index + n - 1) % n
+        };
+        self.find_pending_scroll = true;
+    }
+
+    // ---------- trash page ----------
+
+    fn reload_trash(&mut self) {
+        self.trash_entries = self.storage.list_trash();
+        self.trash_count = self.trash_entries.len();
+    }
+
+    fn open_trash(&mut self) {
+        self.close_history();
+        self.rename = None;
+        self.trash_error = None;
+        self.trash_confirm_delete = None;
+        self.trash_confirm_empty_until = None;
+        self.reload_trash();
+        self.trash_open = true;
+    }
+
+    fn close_trash(&mut self) {
+        self.trash_open = false;
+        self.trash_confirm_delete = None;
+        self.trash_confirm_empty_until = None;
+        self.trash_error = None;
+    }
+
+    fn restore_trash_entry(&mut self, id: &str) {
+        self.trash_error = None;
+        match self.storage.restore_trash(id) {
+            Ok(rel) => {
+                let colors = self.storage.load_colors();
+                if let Some(n) = self.storage.read_note(&rel, &colors) {
+                    if !self.notes.iter().any(|x| x.path == n.path) {
+                        self.notes.push(n.clone());
+                    }
+                    self.notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path)));
+                    if self.current.is_empty() || self.current_note().is_none() {
+                        self.activate_note(&n);
+                    }
+                }
+                if self.undo_delete.as_ref().map(|(e, _)| e.id == id).unwrap_or(false) {
+                    self.undo_delete = None;
+                }
+                self.last_error = None;
+                self.reload_trash();
+                self.notify("已恢复到原位置");
+            }
+            Err(e) => {
+                self.trash_error = Some(e.to_string());
+                self.reload_trash();
+            }
+        }
+    }
+
+    fn delete_trash_entry(&mut self, id: &str) {
+        self.trash_error = None;
+        match self.storage.delete_trash_forever(id) {
+            Ok(()) => {
+                if self.undo_delete.as_ref().map(|(e, _)| e.id == id).unwrap_or(false) {
+                    self.undo_delete = None;
+                }
+                self.reload_trash();
+                self.notify("已彻底删除");
+            }
+            Err(e) => {
+                self.trash_error = Some(e.to_string());
+                self.reload_trash();
+            }
+        }
+    }
+
+    fn empty_trash_all(&mut self) {
+        self.trash_error = None;
+        match self.storage.empty_trash() {
+            Ok(n) => {
+                self.undo_delete = None;
+                self.reload_trash();
+                self.notify(if n > 0 { "回收站已清空" } else { "回收站已经是空的" });
+            }
+            Err(e) => {
+                self.trash_error = Some(e.to_string());
+                self.reload_trash();
+            }
         }
     }
 
@@ -1038,7 +1600,8 @@ impl App {
                     self.rename = None;
                 }
                 self.undo_delete = Some((entry, Instant::now()));
-                self.notify("已移到回收站，可撤销");
+                self.reload_trash();
+                self.notify("已移到回收站，8 秒内可撤销");
             }
             Err(e) => {
                 self.notify(format!("删除失败：{}", cut(&e.to_string(), 40)));
@@ -1402,7 +1965,7 @@ fn win_btn_paint(ui: &Ui, rect: Rect, resp: &egui::Response, t: &Theme, glyph: W
         t.on_surface_variant
     };
     let c = rect.center();
-    let stroke = Stroke::new(1.1, fg);
+    let stroke = Stroke::new(1.1_f32, fg);
     match glyph {
         WinGlyph::Minimize => {
             painter.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], stroke);
@@ -1453,11 +2016,11 @@ fn new_note_button(ui: &mut Ui, width: f32, height: f32, label: &str, t: &Theme)
     let r = 5.0;
     painter.line_segment(
         [pos2(plus_c.x - r, plus_c.y), pos2(plus_c.x + r, plus_c.y)],
-        Stroke::new(1.8, t.on_primary),
+        Stroke::new(1.8_f32, t.on_primary),
     );
     painter.line_segment(
         [pos2(plus_c.x, plus_c.y - r), pos2(plus_c.x, plus_c.y + r)],
-        Stroke::new(1.8, t.on_primary),
+        Stroke::new(1.8_f32, t.on_primary),
     );
     painter.galley(pos2(left + icon_w + gap, cy - galley.size().y / 2.0), galley, t.on_primary);
     resp.clicked()
@@ -1470,7 +2033,7 @@ impl App {
         ui.painter().rect_filled(ui.available_rect_before_wrap(), CornerRadius::ZERO, t.surface_variant);
         ui.painter().line_segment(
             [pos2(width - 1.0, 0.0), pos2(width - 1.0, ui.available_height())],
-            Stroke::new(1.0, t.outline),
+            Stroke::new(1.0_f32, t.outline),
         );
 
         ui.add_space(9.0);
@@ -1489,12 +2052,17 @@ impl App {
             let w = (ui.available_width() - 16.0).max(120.0);
             new_clicked = new_note_button(ui, w, 36.0, "新建便签", t);
         });
-        if new_clicked && self.conflict.is_none() && !self.settings_open && self.rename.is_none() {
+        if new_clicked
+            && self.conflict.is_none()
+            && !self.settings_open
+            && self.rename.is_none()
+            && !self.trash_open
+        {
             self.create("未命名便签", None);
         }
         ui.add_space(12.0);
 
-        // 搜索
+        // 搜索（覆盖所有便签与当前未保存草稿）
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             let w = (ui.available_width() - 16.0).max(120.0);
@@ -1514,7 +2082,7 @@ impl App {
         ui.add_space(10.0);
         ui.separator();
 
-        // 便签栈：不区分分类，统一按最近修改排序；搜索覆盖未保存草稿
+        // 便签列表：不区分分类，统一按最近修改排序；卡片右下角显示月-日，方便按日期找笔记
         let kw = self.search.trim().to_lowercase();
         let current = self.current.clone();
         let current_content = self.content.clone();
@@ -1542,7 +2110,7 @@ impl App {
             Delete(String),
         }
         let mut action: Option<NoteAction> = None;
-        let list_h = (ui.available_height() - 44.0).max(120.0);
+        let list_h = (ui.available_height() - 40.0).max(100.0);
         ScrollArea::vertical()
             .id_salt("note_list")
             .max_height(list_h)
@@ -1573,15 +2141,20 @@ impl App {
                         paint_paper(ui.painter(), card_rect, card_bg, tex, false, true, true, t);
                     }
                     if is_current {
-                        ui.painter().rect_stroke(card_rect, CornerRadius::same(4), Stroke::new(1.4, t.accent), StrokeKind::Inside);
+                        ui.painter().rect_stroke(card_rect, CornerRadius::same(4), Stroke::new(1.4_f32, t.accent), StrokeKind::Inside);
                     } else if resp.hovered() {
                         ui.painter().rect_stroke(
                             card_rect,
                             CornerRadius::same(4),
-                            Stroke::new(1.0, rgba(t.on_surface_variant, 90)),
+                            Stroke::new(1.0_f32, rgba(t.on_surface_variant, 90)),
                             StrokeKind::Inside,
                         );
                     }
+                    let resp = resp.on_hover_text(format!(
+                        "修改于 {}\n{}\n右键可重命名或删除",
+                        clock::format_datetime(n.updated_at),
+                        n.path
+                    ));
                     if resp.clicked() {
                         action = Some(NoteAction::Open(n.path.clone()));
                     }
@@ -1611,7 +2184,11 @@ impl App {
                             c.label(RichText::new(format!("√ {}/{}", done, total)).size(9.5).color(t.accent));
                         }
                         c.with_layout(Layout::right_to_left(Align::Center), |c| {
-                            c.label(RichText::new(clock::human_time(n.updated_at)).size(9.5).color(t.date_text));
+                            c.label(
+                                RichText::new(clock::month_day(n.updated_at))
+                                    .size(9.5)
+                                    .color(t.date_text),
+                            );
                         });
                     });
                     ui.add_space(8.0);
@@ -1625,37 +2202,38 @@ impl App {
             None => {}
         }
 
-        ui.add_space(4.0);
+        // 底栏：设置 / 回收站 / 便签数 / 打开目录
+        ui.add_space(2.0);
+        let mut open_settings = false;
+        let mut open_trash = false;
+        let mut open_folder = false;
         ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            if ui
-                .add_sized(
-                    [44.0, 24.0],
-                    egui::Button::new(RichText::new("设置").size(10.5).color(t.on_surface_variant)).frame(false),
-                )
-                .on_hover_text("主题色、数据位置等设置")
-                .clicked()
-            {
-                self.close_history();
-                self.rename = None;
-                self.settings_open = true;
-            }
-            ui.add_space(2.0);
-            ui.label(RichText::new(format!("{} 张便签", self.notes.len())).size(10.0).color(t.date_text));
+            ui.add_space(8.0);
+            open_settings = bar_button(ui, "设置", t, t.on_surface_variant);
+            let trash_label = if self.trash_count > 0 {
+                format!("回收站 {}", self.trash_count)
+            } else {
+                "回收站".to_string()
+            };
+            let trash_col = if self.trash_count > 0 { t.accent } else { t.on_surface_variant };
+            open_trash = bar_button(ui, &trash_label, t, trash_col);
+            ui.label(RichText::new(format!("{} 张", self.notes.len())).size(10.0).color(t.date_text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(12.0);
-                if ui
-                    .add_sized(
-                        [44.0, 24.0],
-                        egui::Button::new(RichText::new("目录").size(10.5).color(t.on_surface_variant)).frame(false),
-                    )
-                    .on_hover_text("打开笔记文件夹")
-                    .clicked()
-                {
-                    self.open_folder();
-                }
+                ui.add_space(6.0);
+                open_folder = bar_button(ui, "目录", t, t.on_surface_variant);
             });
         });
+        if open_folder {
+            self.open_folder();
+        }
+        if open_trash && self.conflict.is_none() && !self.settings_open && self.rename.is_none() {
+            self.open_trash();
+        }
+        if open_settings {
+            self.close_history();
+            self.rename = None;
+            self.settings_open = true;
+        }
     }
 
     fn render_stage(&mut self, ctx: &Context, ui: &mut Ui) {
@@ -1691,10 +2269,15 @@ impl App {
         // 空状态：没有任何便签时不允许在“隐形编辑器”里输入后被丢弃
         if self.current_note().is_none() {
             let mut create_new = false;
+            let logo = self.logo.clone();
             {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect).layout(Layout::top_down(Align::LEFT)));
                 child.vertical_centered(|ui| {
-                    ui.add_space((content_rect.height() * 0.20).max(40.0));
+                    ui.add_space((content_rect.height() * 0.15).max(24.0));
+                    if let Some(tex) = &logo {
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(74.0))).corner_radius(CornerRadius::same(18)));
+                        ui.add_space(14.0);
+                    }
                     ui.label(RichText::new("还没有便签").font(kai(25.0)).color(t.on_bg));
                     ui.add_space(8.0);
                     ui.label(
@@ -1813,106 +2396,239 @@ impl App {
         child.add_space(10.0);
         child.painter().line_segment(
             [pos2(child.min_rect().left(), child.min_rect().bottom()), pos2(content_rect.right(), child.min_rect().bottom())],
-            Stroke::new(1.0, t.outline),
+            Stroke::new(1.0_f32, t.outline),
         );
         child.add_space(6.0);
 
-        let body_rect = Rect::from_min_max(
-            pos2(content_rect.left(), child.min_rect().bottom() + 6.0),
-            pos2(content_rect.right(), content_rect.bottom()),
-        );
-        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::LEFT)));
-        let mut ly = body_rect.top() + 30.0;
-        while ly < body_rect.bottom() - 4.0 {
-            body.painter().line_segment(
-                [pos2(body_rect.left(), ly), pos2(body_rect.right(), ly)],
-                Stroke::new(1.0, rgba(t.on_bg, 20)),
-            );
-            ly += 30.0;
-        }
+        // 排版三档：正文字号 / 行距 / 编辑区宽度
+        let base = self.settings.font_px();
+        let line_mul = self.settings.line_mul();
+        let max_w = self
+            .settings
+            .content_max_width()
+            .map(|w| w.min(content_rect.width()))
+            .unwrap_or(content_rect.width());
+        let avail_w = max_w.max(140.0);
+        let x_off = ((content_rect.width() - avail_w) * 0.5).max(0.0);
+        let body_left = content_rect.left() + x_off;
+        let body_top = child.min_rect().bottom() + 6.0;
+        let body_rect = Rect::from_min_max(pos2(body_left, body_top), pos2(body_left + avail_w, content_rect.bottom()));
         let read_mode = self.read_mode;
-        let mut content = self.content.clone();
-        let mut clicked_row: Option<usize> = None;
-        let mut changed = false;
+        let query = if self.find_open { self.find_query.trim().to_string() } else { String::new() };
+        let editor_id = Id::new("editor_body");
+        let style = MdStyle { base, line_mul };
 
-        ScrollArea::vertical().id_salt("editor_body").show(&mut body, |ui| {
-            let (origin, g) = if read_mode {
-                let origin = ui.cursor().min;
-                let g = md_galley(ctx, &content, body_rect.width(), 15.0, true, t);
-                ui.label(g.clone());
-                (origin, g)
-            } else {
-                let resp = ui.add(
-                    TextEdit::multiline(&mut content)
-                        .frame(false)
-                        .margin(Margin::ZERO)
-                        .text_color(t.on_bg)
-                        .desired_width(body_rect.width())
-                        .min_size(Vec2::new(body_rect.width(), body_rect.height()))
-                        .layouter(&mut |u, text, wrap| md_galley(u.ctx(), text.as_str(), wrap, 15.0, true, t)),
-                );
-                if resp.changed() {
-                    changed = true;
-                }
-                let g = md_galley(ctx, &content, body_rect.width(), 15.0, true, t);
-                (resp.rect.min, g)
-            };
-            let lines: Vec<&str> = content.lines().collect();
-            for (row, line) in lines.iter().enumerate() {
-                if row >= g.rows.len() {
-                    continue;
-                }
-                let r = g.rows[row].rect();
-                if line.trim() == "---" {
-                    let y = origin.y + r.center().y;
-                    ui.painter().line_segment(
-                        [pos2(origin.x, y), pos2(origin.x + body_rect.width() - 6.0, y)],
-                        Stroke::new(1.1, rgba(t.on_surface_variant, 110)),
-                    );
-                    continue;
-                }
-                if read_mode {
-                    continue;
-                }
-                let is_task = line.starts_with("- [ ] ") || line.starts_with("- [x] ") || line.starts_with("- [X] ");
-                if !is_task {
-                    continue;
-                }
-                let box_rect = Rect::from_min_size(
-                    pos2(origin.x + r.min.x + 14.0, origin.y + r.min.y + (r.height() - 15.0) / 2.0),
-                    Vec2::new(15.0, 15.0),
-                );
-                let checked = line.starts_with("- [x] ") || line.starts_with("- [X] ");
-                let painter = ui.painter();
-                // 待办方框左侧的 "- [ ]" 是隐藏文本，绘制位置按 Galley 行起点偏移
-                let unchecked_fill = if t.is_dark { rgba(Color32::from_rgb(255, 255, 255), 18) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 150) };
-                painter.rect_filled(box_rect, CornerRadius::same(3), if checked { t.primary } else { unchecked_fill });
-                painter.rect_stroke(box_rect, CornerRadius::same(3), Stroke::new(1.3, t.primary), StrokeKind::Inside);
-                if checked {
-                    painter.text(box_rect.center(), egui::Align2::CENTER_CENTER, "√", FontId::proportional(11.0), t.on_primary);
-                }
-                if ui.interact(box_rect, Id::new(("task", row)), Sense::click()).clicked() {
-                    clicked_row = Some(row);
+        // 粘贴网址 → 自动包成 Markdown 链接（有选区则用选中文字做标题，否则插入“链接文字”并选中它）
+        if !read_mode && self.editor_focus {
+            if let Some((a, b)) = self.editor_sel {
+                let candidates: Vec<String> = ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|e| if let Event::Paste(s) = e { Some(s.clone()) } else { None })
+                        .collect()
+                });
+                for s in candidates {
+                    if let Some((new_text, new_sel)) = markdown::paste_url_into(&self.content, (a, b), &s) {
+                        ctx.input_mut(|i| {
+                            let mut done = false;
+                            i.events.retain(|ev| {
+                                if !done {
+                                    if let Event::Paste(p) = ev {
+                                        if p == &s {
+                                            done = true;
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            });
+                        });
+                        self.content = new_text;
+                        self.title_buf = display_title(&self.content, &stem);
+                        self.mark_dirty();
+                        if let Some(mut st) = TextEdit::load_state(ctx, editor_id) {
+                            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(new_sel.0), CCursor::new(new_sel.1))));
+                            TextEdit::store_state(ctx, editor_id, st);
+                        }
+                        self.editor_sel = Some(new_sel);
+                        break;
+                    }
                 }
             }
+        }
+
+        let mut content = self.content.clone();
+        let mut clicked_task_row: Option<usize> = None;
+        let mut changed = false;
+        let mut did_scroll = false;
+
+        // 文内查找：把匹配所在行滚到视野中间
+        let scroll_char = if self.find_open && self.find_pending_scroll {
+            let m = self.find_matches_now();
+            if m.is_empty() {
+                None
+            } else {
+                let idx = self.find_index.min(m.len() - 1);
+                let byte = m[idx].0.min(content.len());
+                Some(content[..byte].chars().count())
+            }
+        } else {
+            None
+        };
+        let scroll_line = scroll_char.map(|c| markdown::line_index_at_char(&content, c));
+
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::LEFT)));
+        ScrollArea::vertical().id_salt("editor_body").auto_shrink([false, false]).show(&mut body, |ui| {
+            if read_mode {
+                let blocks = markdown::parse_blocks(&content);
+                let (scrolled, toggled) = paint_read_blocks(ui, ctx, &blocks, avail_w, base, line_mul, &query, t, scroll_line);
+                did_scroll = scrolled;
+                if let Some(line) = toggled {
+                    clicked_task_row = Some(line);
+                }
+                return;
+            }
+
+            let prev = content.clone();
+            let mut layouter = |u: &Ui, text: &dyn egui::TextBuffer, wrap: f32| -> Arc<Galley> {
+                md_galley(u.ctx(), text.as_str(), wrap, style, &query, t)
+            };
+            let output = TextEdit::multiline(&mut content)
+                .id(editor_id)
+                .frame(false)
+                .margin(Margin::ZERO)
+                .text_color(t.on_bg)
+                .desired_width(avail_w)
+                .min_size(Vec2::new(avail_w, body_rect.height().max(60.0)))
+                .layouter(&mut layouter)
+                .show(ui);
+            let resp = &output.response;
+            if resp.changed() {
+                changed = true;
+            }
+            self.editor_focus = resp.has_focus();
+            if let Some(range) = output.cursor_range {
+                let a = range.secondary.index.min(range.primary.index);
+                let b = range.secondary.index.max(range.primary.index);
+                self.editor_sel = Some((a, b));
+            }
+
+            // 回车自动续列表：`- [ ] `、`- `、`1. ` 等
+            let mut cursor_after: Option<usize> = None;
+            if resp.changed() {
+                if let Some(range) = output.cursor_range {
+                    if range.primary.index == range.secondary.index {
+                        let cur = range.primary.index;
+                        if let Some((new_text, new_cur)) = try_continue_list(&prev, &content, cur) {
+                            content = new_text;
+                            cursor_after = Some(new_cur);
+                        }
+                    }
+                }
+            }
+            if let Some(cur) = cursor_after {
+                if let Some(mut st) = TextEdit::load_state(ctx, editor_id) {
+                    st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(cur))));
+                    TextEdit::store_state(ctx, editor_id, st);
+                }
+                self.editor_sel = Some((cur, cur));
+            }
+
+            // 装饰层：待办方框 / 分隔线（标记字符本身透明占位，编辑器光标仍与源文本逐字对齐）
+            let galley = output.galley.clone();
+            let origin = output.galley_pos;
+            let mut line_start_char = 0usize;
+            for (row, line) in content.split('\n').enumerate() {
+                let trimmed_end = line.trim_end_matches('\r');
+                let is_task = trimmed_end.starts_with("- [ ] ") || trimmed_end.starts_with("- [x] ") || trimmed_end.starts_with("- [X] ");
+                let is_rule = trimmed_end.trim() == "---";
+                if is_task || is_rule {
+                    let line_rect = galley.pos_from_cursor(CCursor::new(line_start_char));
+                    if is_rule {
+                        let y = origin.y + line_rect.center().y;
+                        ui.painter().line_segment(
+                            [pos2(origin.x, y), pos2(origin.x + avail_w, y)],
+                            Stroke::new(1.1_f32, rgba(t.on_surface_variant, 110)),
+                        );
+                    } else {
+                        let checked = !trimmed_end.starts_with("- [ ] ");
+                        let hidden_w = if trimmed_end.len() >= 6 {
+                            let text_rect = galley.pos_from_cursor(CCursor::new(line_start_char + 6));
+                            text_rect.left() - line_rect.left()
+                        } else {
+                            base * 2.2
+                        };
+                        let box_size = (base * 0.93).clamp(13.0, 18.0);
+                        let bx = origin.x + line_rect.left() + ((hidden_w - box_size) * 0.5).max(0.0);
+                        let cy = origin.y + line_rect.center().y;
+                        let box_rect = Rect::from_min_size(pos2(bx, cy - box_size * 0.5), Vec2::splat(box_size));
+                        let painter = ui.painter();
+                        let unchecked_fill = if t.is_dark {
+                            rgba(Color32::from_rgb(255, 255, 255), 18)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                        };
+                        painter.rect_filled(box_rect, CornerRadius::same(3), if checked { t.primary } else { unchecked_fill });
+                        painter.rect_stroke(
+                            box_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.3_f32, if checked { t.primary } else { rgba(t.on_surface_variant, 150) }),
+                            StrokeKind::Inside,
+                        );
+                        if checked {
+                            let p1 = pos2(box_rect.left() + box_size * 0.24, cy + box_size * 0.02);
+                            let p2 = pos2(box_rect.left() + box_size * 0.43, cy + box_size * 0.21);
+                            let p3 = pos2(box_rect.left() + box_size * 0.78, cy - box_size * 0.22);
+                            painter.line_segment([p1, p2], Stroke::new(1.6_f32, t.on_primary));
+                            painter.line_segment([p2, p3], Stroke::new(1.6_f32, t.on_primary));
+                        }
+                        if ui
+                            .interact(box_rect.expand(3.0), Id::new(("task_editor", row)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            clicked_task_row = Some(row);
+                        }
+                    }
+                }
+                line_start_char += line.chars().count() + 1;
+            }
+
+            if let Some(c) = scroll_char {
+                let total_chars = content.chars().count();
+                let r = galley.pos_from_cursor(CCursor::new(c.min(total_chars)));
+                let target = Rect::from_min_size(
+                    origin + r.min.to_vec2(),
+                    Vec2::new(avail_w, r.height().max(base * line_mul)),
+                );
+                ui.scroll_to_rect(target.expand2(Vec2::new(0.0, base * line_mul * 2.0)), Some(Align::Center));
+                did_scroll = true;
+            }
         });
+
         if changed {
             self.content = content;
             self.title_buf = display_title(&self.content, &stem);
             self.mark_dirty();
         }
-        if let Some(row) = clicked_row {
+        if let Some(row) = clicked_task_row {
             if let Some(new_content) = toggle_task_in_content(&self.content, row) {
                 self.content = new_content;
                 self.title_buf = display_title(&self.content, &stem);
                 self.mark_dirty();
+                if self.find_open {
+                    self.find_pending_scroll = true;
+                }
             }
         }
+        if did_scroll || scroll_char.is_some() {
+            self.find_pending_scroll = false;
+        }
 
-        // 底栏
+        // 底栏：安静的反馈 —— 只有保存中 / 失败 / 冲突才显示状态
         let foot = Rect::from_min_max(pos2(paper.left() + 44.0, paper.bottom() - 34.0), pos2(paper.right() - 44.0, paper.bottom() - 8.0));
         let paint = ui.painter();
-        paint.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0, t.outline));
+        paint.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0_f32, t.outline));
         let saving = self.dirty_since.is_some();
         let (dot_color, status_text) = if self.conflict.is_some() {
             (t.accent, "存在版本冲突，已暂停自动保存".to_string())
@@ -1921,23 +2637,115 @@ impl App {
         } else if saving {
             (t.primary, "保存中…".to_string())
         } else {
-            (t.secondary, "已保存 · 直接编辑 .md 文件".to_string())
+            (Color32::TRANSPARENT, String::new())
         };
-        paint.circle_filled(pos2(foot.left() + 4.0, foot.center().y), 3.0, dot_color);
-        paint.text(
-            pos2(foot.left() + 14.0, foot.center().y),
-            egui::Align2::LEFT_CENTER,
-            status_text,
-            FontId::proportional(10.0),
-            t.date_text,
-        );
-        paint.text(
-            pos2(foot.right(), foot.center().y),
-            egui::Align2::RIGHT_CENTER,
-            "Ctrl+N 新建   Ctrl+K 搜索   Ctrl+E 阅读   Ctrl+S 保存",
-            FontId::proportional(10.0),
-            t.date_text,
-        );
+        if !status_text.is_empty() {
+            paint.circle_filled(pos2(foot.left() + 4.0, foot.center().y), 3.0, dot_color);
+            paint.text(
+                pos2(foot.left() + 14.0, foot.center().y),
+                egui::Align2::LEFT_CENTER,
+                status_text,
+                FontId::proportional(10.0),
+                t.date_text,
+            );
+        }
+        if self.settings.show_shortcuts {
+            paint.text(
+                pos2(foot.right(), foot.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "Ctrl+N 新建 · Ctrl+F 查找 · Ctrl+E 阅读 · Ctrl+S 保存",
+                FontId::proportional(10.0),
+                t.date_text,
+            );
+        }
+    }
+
+    fn render_find(&mut self, ctx: &Context) {
+        if !self.find_open {
+            return;
+        }
+        let t = self.theme();
+        let screen = ctx.screen_rect();
+        let mut close = false;
+        let mut step: Option<bool> = None;
+        let width = 300.0_f32.min(screen.width() - 32.0);
+        egui::Area::new(Id::new("find_bar"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(screen.right() - width - 18.0, 44.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.outline))
+                    .corner_radius(CornerRadius::same(9))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if t.is_dark { 120 } else { 36 }),
+                    })
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 24.0);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut self.find_query)
+                                    .id(Id::new("find_input"))
+                                    .hint_text("在文中查找…")
+                                    .font(FontId::proportional(12.0))
+                                    .text_color(t.on_bg)
+                                    .desired_width((width - 182.0).max(96.0))
+                                    .margin(Margin::symmetric(8, 5)),
+                            );
+                            if self.find_focus {
+                                resp.request_focus();
+                                self.find_focus = false;
+                            }
+                            if resp.changed() {
+                                self.find_index = 0;
+                                self.find_pending_scroll = true;
+                            }
+                            let matches = self.find_matches_now().len();
+                            let label = if self.find_query.trim().is_empty() {
+                                String::new()
+                            } else if matches == 0 {
+                                "无匹配".to_string()
+                            } else {
+                                format!("{} / {}", self.find_index.min(matches - 1) + 1, matches)
+                            };
+                            if !label.is_empty() {
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(10.0)
+                                        .color(if matches == 0 { t.accent } else { t.date_text }),
+                                );
+                            }
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            if enter && (resp.has_focus() || resp.lost_focus()) {
+                                step = Some(!shift);
+                                self.find_focus = true;
+                            }
+                            if compact_icon_button(ui, "↑", t, "上一个 (Shift+Enter)") {
+                                step = Some(false);
+                                self.find_focus = true;
+                            }
+                            if compact_icon_button(ui, "↓", t, "下一个 (Enter)") {
+                                step = Some(true);
+                                self.find_focus = true;
+                            }
+                            if compact_icon_button(ui, "×", t, "关闭 (Esc)") {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if let Some(forward) = step {
+            self.find_step(forward);
+            ctx.memory_mut(|m| m.request_focus(Id::new("find_input")));
+        }
+        if close {
+            self.close_find();
+        }
     }
 
     // ---------- modal dialogs ----------
@@ -2095,7 +2903,7 @@ impl App {
                                         .color(if is_sel { t.accent } else { t.on_surface_variant }),
                                 )
                                 .fill(if is_sel { rgba(t.primary, 34) } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(1.0, if is_sel { t.accent } else { t.outline }))
+                                .stroke(Stroke::new(1.0_f32, if is_sel { t.accent } else { t.outline }))
                                 .corner_radius(CornerRadius::same(4))
                                 .min_size(Vec2::new(154.0, 40.0));
                                 if ui.add(btn).clicked() {
@@ -2224,10 +3032,14 @@ impl App {
             });
 
         if do_close {
-            self.try_close(ctx);
+            self.request_close(ctx);
         }
         if do_min {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            if self.settings.minimize_to_tray {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
         }
         if do_pin {
             self.pinned = !self.pinned;
@@ -2253,7 +3065,21 @@ impl App {
         let mut picked: Option<usize> = None;
         let mut close = false;
         let mut open_dir = false;
-        let theme_idx = self.theme_idx;
+        let mut new_font: Option<usize> = None;
+        let mut new_line: Option<usize> = None;
+        let mut new_width: Option<usize> = None;
+        let mut new_shortcuts: Option<bool> = None;
+        let mut new_min: Option<bool> = None;
+        let mut new_close: Option<bool> = None;
+        let theme_idx = self.settings.theme;
+        let cur_font = self.settings.font_size.min(FONT_SIZE_CHOICES.len() - 1);
+        let cur_line = self.settings.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
+        let cur_width = self.settings.content_width.min(CONTENT_WIDTH_CHOICES.len() - 1);
+        let cur_shortcuts = self.settings.show_shortcuts;
+        let cur_min = self.settings.minimize_to_tray;
+        let cur_close = self.settings.close_to_tray;
+        let root_display = self.storage.root().display().to_string();
+        let scroll_h = (screen.height() - 170.0).clamp(220.0, 640.0);
         egui::Window::new("设置")
             .order(Order::Foreground)
             .collapsible(false)
@@ -2262,91 +3088,327 @@ impl App {
             .default_width(win_w)
             .show(ctx, |ui| {
                 ui.set_max_width(win_w - 16.0);
-                ui.label(RichText::new("主题外观").size(11.0).color(t.date_text));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (i, th) in THEMES.iter().enumerate() {
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(102.0, 80.0), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let is_cur = i == theme_idx;
-                        let border = if is_cur {
-                            Stroke::new(1.6, th.accent)
-                        } else if resp.hovered() {
-                            Stroke::new(1.0, th.on_surface_variant)
-                        } else {
-                            Stroke::new(1.0, th.outline)
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(7), th.bg);
-                        p.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
-                        // 迷你预览：一张纸、一行标题、一条正文和一个主色点
-                        let paper = rect.shrink(8.0);
-                        let header = Rect::from_min_size(pos2(paper.left(), paper.top()), Vec2::new(paper.width(), 24.0));
-                        p.rect_filled(header, CornerRadius::same(3), th.surface);
-                        p.circle_filled(pos2(paper.left() + 8.0, paper.top() + 8.0), 2.4, th.primary);
-                        p.line_segment(
-                            [pos2(paper.left() + 15.0, paper.top() + 8.0), pos2(paper.left() + 42.0, paper.top() + 8.0)],
-                            Stroke::new(2.2, th.on_bg),
-                        );
-                        p.circle_filled(pos2(paper.left() + 5.0, paper.top() + 22.0), 2.4, th.accent);
-                        p.line_segment(
-                            [pos2(paper.left() + 13.0, paper.top() + 22.0), pos2(paper.right() - 8.0, paper.top() + 22.0)],
-                            Stroke::new(2.0, rgba(th.on_surface_variant, 170)),
-                        );
-                        p.text(
-                            pos2(rect.center().x, rect.bottom() - 14.0),
-                            Align2::CENTER_CENTER,
-                            th.name,
-                            FontId::proportional(10.5),
-                            th.on_surface,
-                        );
-                        if is_cur {
-                            p.circle_filled(pos2(rect.right() - 11.0, rect.top() + 11.0), 5.2, th.accent);
-                        }
-                        if resp.clicked() {
-                            picked = Some(i);
+                ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("主题外观").size(11.0).color(t.date_text));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, th) in THEMES.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(102.0, 80.0), Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let is_cur = i == theme_idx;
+                                let border = if is_cur {
+                                    Stroke::new(1.6_f32, th.accent)
+                                } else if resp.hovered() {
+                                    Stroke::new(1.0_f32, th.on_surface_variant)
+                                } else {
+                                    Stroke::new(1.0_f32, th.outline)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, CornerRadius::same(7), th.bg);
+                                p.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
+                                // 迷你预览：一张纸、一行标题、一条正文和一个主色点
+                                let paper = rect.shrink(8.0);
+                                let header = Rect::from_min_size(pos2(paper.left(), paper.top()), Vec2::new(paper.width(), 24.0));
+                                p.rect_filled(header, CornerRadius::same(3), th.surface);
+                                p.circle_filled(pos2(paper.left() + 8.0, paper.top() + 8.0), 2.4, th.primary);
+                                p.line_segment(
+                                    [pos2(paper.left() + 15.0, paper.top() + 8.0), pos2(paper.left() + 42.0, paper.top() + 8.0)],
+                                    Stroke::new(2.2_f32, th.on_bg),
+                                );
+                                p.circle_filled(pos2(paper.left() + 5.0, paper.top() + 22.0), 2.4, th.accent);
+                                p.line_segment(
+                                    [pos2(paper.left() + 13.0, paper.top() + 22.0), pos2(paper.right() - 8.0, paper.top() + 22.0)],
+                                    Stroke::new(2.0_f32, rgba(th.on_surface_variant, 170)),
+                                );
+                                p.text(
+                                    pos2(rect.center().x, rect.bottom() - 14.0),
+                                    Align2::CENTER_CENTER,
+                                    th.name,
+                                    FontId::proportional(10.5),
+                                    th.on_surface,
+                                );
+                                if is_cur {
+                                    p.circle_filled(pos2(rect.right() - 11.0, rect.top() + 11.0), 5.2, th.accent);
+                                }
+                                if resp.clicked() {
+                                    picked = Some(i);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("选中的主题会立即应用并记住，所有便签共用同一主题。").size(10.0).color(t.date_text));
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("显示与排版").size(11.0).color(t.date_text));
+                        ui.add_space(6.0);
+                        if let Some(i) = choice_row(ui, "正文字号", &TIER_LABELS, cur_font, t) {
+                            new_font = Some(i);
                         }
                         ui.add_space(4.0);
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(RichText::new("选中的主题会立即应用并记住，所有便签共用同一主题。").size(10.0).color(t.date_text));
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("数据位置").size(11.0).color(t.date_text));
-                ui.add_space(4.0);
-                ui.label(RichText::new(self.storage.root().display().to_string()).size(11.0).color(t.on_bg));
-                ui.add_space(6.0);
-                if ui.button("打开笔记目录").clicked() {
-                    open_dir = true;
-                }
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("快捷操作").size(11.0).color(t.date_text));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Ctrl+N 新建 · Ctrl+K 搜索 · Ctrl+E 阅读/编辑 · Ctrl+S 立即保存 · 列表右键可重命名或删除")
-                        .size(10.5)
-                        .color(t.on_surface_variant),
-                );
-                ui.add_space(14.0);
+                        if let Some(i) = choice_row(ui, "行距", &LINE_LABELS, cur_line, t) {
+                            new_line = Some(i);
+                        }
+                        ui.add_space(4.0);
+                        if let Some(i) = choice_row(ui, "编辑区宽度", &WIDTH_LABELS, cur_width, t) {
+                            new_width = Some(i);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "当前正文 {:.1}px · 行距 {:.2} 倍 · {}",
+                                FONT_SIZE_CHOICES[cur_font],
+                                LINE_HEIGHT_CHOICES[cur_line],
+                                if CONTENT_WIDTH_CHOICES[cur_width].is_some() { "正文居中留白" } else { "正文铺满纸面" }
+                            ))
+                            .size(9.5)
+                            .color(t.date_text),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("界面与托盘").size(11.0).color(t.date_text));
+                        ui.add_space(6.0);
+                        let v = toggle_row(ui, "底栏显示快捷键提示", "关闭后底栏只保留必要状态，界面更安静", cur_shortcuts, t);
+                        if v != cur_shortcuts {
+                            new_shortcuts = Some(v);
+                        }
+                        ui.add_space(6.0);
+                        let v = toggle_row(ui, "最小化时隐藏到系统托盘", "点最小化后收进托盘，点击托盘图标恢复", cur_min, t);
+                        if v != cur_min {
+                            new_min = Some(v);
+                        }
+                        ui.add_space(6.0);
+                        let v = toggle_row(ui, "关闭窗口时最小化到托盘", "点关闭只隐藏到托盘；从托盘菜单“退出纸签”才真正退出", cur_close, t);
+                        if v != cur_close {
+                            new_close = Some(v);
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("数据位置").size(11.0).color(t.date_text));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&root_display).size(11.0).color(t.on_bg));
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "打开笔记目录", t, false) {
+                            open_dir = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("快捷操作").size(11.0).color(t.date_text));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Ctrl+N 新建 · Ctrl+F 文内查找 · Ctrl+K 搜索笔记 · Ctrl+E 阅读/编辑 · Ctrl+S 立即保存")
+                                .size(10.0)
+                                .color(t.on_surface_variant),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("列表右键可重命名或删除；列表回车自动续写列表；粘贴网址自动包成 Markdown 链接")
+                                .size(10.0)
+                                .color(t.date_text),
+                        );
+                    });
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("关闭").clicked() {
+                    if primary_button(ui, "完成", t) {
                         close = true;
                     }
-                    ui.label(RichText::new("Esc 也可关闭").size(10.0).color(t.date_text));
+                    ui.label(RichText::new("Esc 也可关闭 · 修改会立即生效并记住").size(9.5).color(t.date_text));
                 });
             });
         if let Some(i) = picked {
             self.set_theme(i);
+        }
+        if let Some(i) = new_font {
+            self.change_settings(|s| s.font_size = i);
+        }
+        if let Some(i) = new_line {
+            self.change_settings(|s| s.line_height = i);
+        }
+        if let Some(i) = new_width {
+            self.change_settings(|s| s.content_width = i);
+        }
+        if let Some(v) = new_shortcuts {
+            self.change_settings(|s| s.show_shortcuts = v);
+        }
+        if let Some(v) = new_min {
+            self.change_settings(|s| s.minimize_to_tray = v);
+        }
+        if let Some(v) = new_close {
+            self.change_settings(|s| s.close_to_tray = v);
         }
         if open_dir {
             self.open_folder();
         }
         if close {
             self.settings_open = false;
+        }
+    }
+
+    fn render_trash(&mut self, ctx: &Context) {
+        if !self.trash_open {
+            return;
+        }
+        let t = self.theme();
+        modal_backdrop(ctx, t);
+        let screen = ctx.screen_rect();
+        let win_w = 590.0_f32.min((screen.width() - 48.0).max(340.0));
+        let now = Instant::now();
+        let mut restore_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        let mut set_confirm: Option<(String, Instant)> = None;
+        let mut empty_now = false;
+        let mut set_empty_confirm = false;
+        let mut close = false;
+        let entries = self.trash_entries.clone();
+        let total = entries.len();
+        let err = self.trash_error.clone();
+        let confirm_delete = self.trash_confirm_delete.clone();
+        let empty_until = self.trash_confirm_empty_until;
+        egui::Window::new("回收站")
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(win_w)
+            .show(ctx, |ui| {
+                ui.set_max_width(win_w - 16.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("共 {} 项", total)).size(11.0).color(t.on_surface_variant));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if total > 0 {
+                            let armed = empty_until.map(|u| now < u).unwrap_or(false);
+                            if ghost_button(ui, if armed { "再次点击确认清空" } else { "清空回收站" }, t, true) {
+                                if armed {
+                                    empty_now = true;
+                                } else {
+                                    set_empty_confirm = true;
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("删除的便签先进入这里，30 天后自动清理；恢复会回到原来的位置。")
+                        .size(10.0)
+                        .color(t.date_text),
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                if let Some(e) = &err {
+                    ui.label(RichText::new(format!("操作失败：{}", cut(e, 72))).size(10.5).color(t.accent));
+                    ui.add_space(4.0);
+                }
+                let list_h = (screen.height() - 290.0).clamp(130.0, 380.0);
+                ScrollArea::vertical()
+                    .id_salt("trash_list")
+                    .max_height(list_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.add_space(26.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("回收站是空的").font(kai(17.0)).color(t.on_surface_variant));
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("在便签上右键，或点击右上角“删除”即可移到回收站").size(10.0).color(t.date_text));
+                            });
+                            ui.add_space(26.0);
+                            return;
+                        }
+                        for e in &entries {
+                            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), Sense::hover());
+                            let armed = confirm_delete
+                                .as_ref()
+                                .map(|(id, until)| id == &e.id && now < *until)
+                                .unwrap_or(false);
+                            let p = ui.painter();
+                            p.rect_filled(row_rect, CornerRadius::same(7), rgba(t.on_bg, if t.is_dark { 12 } else { 6 }));
+                            p.rect_stroke(
+                                row_rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0_f32, if armed { rgba(t.accent, 170) } else { rgba(t.on_bg, 16) }),
+                                StrokeKind::Inside,
+                            );
+                            let text_rect = Rect::from_min_max(
+                                pos2(row_rect.left() + 12.0, row_rect.top() + 9.0),
+                                pos2(row_rect.right() - 196.0, row_rect.bottom() - 7.0),
+                            );
+                            let mut child =
+                                ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::LEFT)));
+                            child.label(RichText::new(cut(&e.display_name, 28)).font(kai(14.0)).color(t.on_bg));
+                            child.add_space(1.0);
+                            child.label(
+                                RichText::new(format!(
+                                    "{}  ·  删除于 {}  ·  {}",
+                                    cut(&e.original_rel, 24),
+                                    clock::format_datetime(e.deleted_at),
+                                    fmt_size(e.size)
+                                ))
+                                .size(9.5)
+                                .color(t.date_text),
+                            );
+                            let btn_rect = Rect::from_min_max(
+                                pos2(row_rect.right() - 186.0, row_rect.top() + 14.0),
+                                pos2(row_rect.right() - 8.0, row_rect.bottom() - 14.0),
+                            );
+                            let mut bui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(btn_rect).layout(Layout::right_to_left(Align::Center)));
+                            if ghost_button(&mut bui, if armed { "确认彻底删除" } else { "彻底删除" }, t, true) {
+                                if armed {
+                                    delete_id = Some(e.id.clone());
+                                } else {
+                                    set_confirm = Some((e.id.clone(), now + Duration::from_secs(4)));
+                                }
+                            }
+                            if ghost_button(&mut bui, "恢复", t, false) {
+                                restore_id = Some(e.id.clone());
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "完成", t) {
+                        close = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("Esc 关闭").size(9.5).color(t.date_text));
+                    });
+                });
+            });
+        if let Some((id, until)) = set_confirm {
+            self.trash_confirm_delete = Some((id, until));
+        }
+        if set_empty_confirm {
+            self.trash_confirm_empty_until = Some(now + Duration::from_secs(4));
+        }
+        if let Some(id) = restore_id {
+            self.restore_trash_entry(&id);
+        }
+        if let Some(id) = delete_id {
+            self.trash_confirm_delete = None;
+            self.delete_trash_entry(&id);
+        }
+        if empty_now {
+            self.trash_confirm_empty_until = None;
+            self.empty_trash_all();
+        }
+        if close {
+            self.close_trash();
         }
     }
 
@@ -2474,28 +3536,548 @@ fn modal_backdrop(ctx: &Context, t: &Theme) {
         });
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // 系统关闭（Alt+F4 等）与自绘 × 共用同一条保存拦截
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.flush_current().is_err() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if self.conflict.is_some() {
-                    self.notify("请先处理版本冲突再关闭");
-                } else if let Some(err) = self.last_error.clone() {
-                    self.notify(format!("保存失败，已取消关闭：{}", cut(&err, 28)));
+fn bar_button(ui: &mut Ui, label: &str, t: &Theme, color: Color32) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), color);
+    let size = Vec2::new(galley.size().x + 14.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 40));
+    }
+    ui.painter().galley(
+        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    resp.clicked()
+}
+
+fn compact_icon_button(ui: &mut Ui, glyph: &str, t: &Theme, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 40));
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(13.0),
+        if resp.hovered() { t.accent } else { t.on_surface_variant },
+    );
+    resp.clicked()
+}
+
+fn primary_button(ui: &mut Ui, label: &str, t: &Theme) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), t.on_primary);
+    let size = Vec2::new((galley.size().x + 32.0).max(72.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let fill = if hovered { rgba(t.primary, 220) } else { t.primary };
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    p.galley(
+        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        t.on_primary,
+    );
+    resp.clicked()
+}
+
+fn ghost_button(ui: &mut Ui, label: &str, t: &Theme, danger: bool) -> bool {
+    let color = if danger { t.accent } else { t.on_surface_variant };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.0), color);
+    let size = Vec2::new((galley.size().x + 20.0).max(56.0), 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, CornerRadius::same(6), rgba(t.primary, 36));
+    }
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, if hovered { rgba(t.accent, 160) } else { rgba(t.on_surface_variant, 70) }),
+        StrokeKind::Inside,
+    );
+    p.galley(
+        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    resp.clicked()
+}
+
+fn toggle_row(ui: &mut Ui, label: &str, hint: &str, value: bool, t: &Theme) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            clicked = true;
+        }
+        let p = ui.painter();
+        let track = if value { t.primary } else { rgba(t.on_bg, if t.is_dark { 46 } else { 34 }) };
+        p.rect_filled(rect, CornerRadius::same(10), track);
+        let cx = if value { rect.right() - 10.0 } else { rect.left() + 10.0 };
+        let knob = if t.is_dark { t.on_bg } else { Color32::WHITE };
+        p.circle_filled(pos2(cx, rect.center().y), 7.0, knob);
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(11.5).color(t.on_bg));
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).size(9.5).color(t.date_text));
+            }
+        });
+    });
+    if clicked {
+        !value
+    } else {
+        value
+    }
+}
+
+fn choice_row(ui: &mut Ui, label: &str, options: &[&str], current: usize, t: &Theme) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(64.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new(label).size(11.5).color(t.on_surface_variant));
+        });
+        for (i, opt) in options.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(64.0, 28.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let sel = i == current;
+            let p = ui.painter();
+            if sel {
+                p.rect_filled(rect, CornerRadius::same(6), rgba(t.primary, if t.is_dark { 70 } else { 46 }));
+                p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, rgba(t.accent, 170)), StrokeKind::Inside);
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(6), rgba(t.on_bg, 12));
+            }
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                *opt,
+                FontId::proportional(11.0),
+                if sel { t.accent } else { t.on_surface_variant },
+            );
+            if resp.clicked() && !sel {
+                picked = Some(i);
+            }
+            ui.add_space(4.0);
+        }
+    });
+    picked
+}
+
+/// Enter inserted one newline at `cursor_char`; if it was pressed on a list
+/// item, continue the list (task / bullet / ordered) or exit on an empty item.
+fn try_continue_list(prev: &str, now: &str, cursor_char: usize) -> Option<(String, usize)> {
+    if now.len() != prev.len() + 1 {
+        return None;
+    }
+    let byte = markdown::char_to_byte(now, cursor_char);
+    if byte == 0 || byte > now.len() || !now[..byte].ends_with('\n') {
+        return None;
+    }
+    let mut without = String::with_capacity(prev.len());
+    without.push_str(&now[..byte - 1]);
+    without.push_str(&now[byte..]);
+    if without != prev {
+        return None;
+    }
+    markdown::apply_list_continuation(now, cursor_char)
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Rich reading view: headings, paragraphs, lists/tasks, quotes with a side bar,
+/// fenced code blocks with a language tag, GFM tables with per-column alignment
+/// and zebra rows, rules. Returns (scrolled_to_find_match, clicked_task_line).
+#[allow(clippy::too_many_arguments)]
+fn paint_read_blocks(
+    ui: &mut Ui,
+    ctx: &Context,
+    blocks: &[Block],
+    width: f32,
+    base: f32,
+    line_mul: f32,
+    query: &str,
+    t: &Theme,
+    scroll_line: Option<usize>,
+) -> (bool, Option<usize>) {
+    let left = ui.cursor().min.x;
+    let y0 = ui.cursor().min.y;
+    let right = left + width;
+    let mut y = y0;
+    let mut scroll_rect: Option<Rect> = None;
+    let mut toggled: Option<usize> = None;
+    let body = FontId::proportional(base);
+    let line_h = base * line_mul;
+    let mono = FontId::monospace(base * 0.88);
+
+    for b in blocks {
+        let by_start = y;
+        match &b.kind {
+            BlockKind::Heading { level, text } => {
+                // The first H1 is already shown in the title field above the paper.
+                if *level == 1 && b.line_start == 0 {
+                    continue;
+                }
+                if y > y0 {
+                    y += base * if *level <= 1 { 0.8 } else { 0.6 };
+                }
+                let size = match level {
+                    1 => base * 1.78,
+                    2 => base * 1.45,
+                    _ => base * 1.2,
+                };
+                let g = inline_galley(ctx, text, width, kai(size), base * 0.88, line_mul * 1.2, t.on_bg, true, query, t);
+                let h = g.size().y.max(size * 1.36);
+                ui.painter().galley(pos2(left, y), g, t.on_bg);
+                y += h + base * 0.42;
+            }
+            BlockKind::Paragraph(text) => {
+                if text.trim().is_empty() {
+                    y += line_h * 0.55;
                 } else {
-                    self.notify("保存失败，已取消关闭");
+                    let g = inline_galley(ctx, text, width, body.clone(), base * 0.88, line_mul, t.on_bg, true, query, t);
+                    let h = g.size().y;
+                    ui.painter().galley(pos2(left, y), g, t.on_bg);
+                    y += h + line_h * 0.42;
+                }
+            }
+            BlockKind::List { marker, task, text } => {
+                let indent = 4.0;
+                let text_x = left + 28.0;
+                let text_w = (width - 28.0).max(40.0);
+                if let Some(done) = task {
+                    let g = inline_galley(
+                        ctx,
+                        text,
+                        text_w,
+                        body.clone(),
+                        base * 0.88,
+                        line_mul,
+                        if *done { t.date_text } else { t.on_bg },
+                        true,
+                        query,
+                        t,
+                    );
+                    let h = g.size().y.max(line_h);
+                    let box_size = (base * 0.92).clamp(13.0, 18.0);
+                    let box_rect = Rect::from_min_size(
+                        pos2(left + indent, y + (line_h - box_size) * 0.5),
+                        Vec2::splat(box_size),
+                    );
+                    let p = ui.painter();
+                    let fill = if *done {
+                        t.primary
+                    } else if t.is_dark {
+                        rgba(t.on_bg, 16)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                    };
+                    p.rect_filled(box_rect, CornerRadius::same(3), fill);
+                    p.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(
+                            1.2_f32,
+                            if *done { t.primary } else { rgba(t.on_surface_variant, 150) },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    if *done {
+                        let p1 = pos2(box_rect.left() + box_size * 0.24, box_rect.center().y + box_size * 0.02);
+                        let p2 = pos2(box_rect.left() + box_size * 0.43, box_rect.center().y + box_size * 0.21);
+                        let p3 = pos2(box_rect.left() + box_size * 0.78, box_rect.center().y - box_size * 0.22);
+                        p.line_segment([p1, p2], Stroke::new(1.6_f32, t.on_primary));
+                        p.line_segment([p2, p3], Stroke::new(1.6_f32, t.on_primary));
+                    }
+                    ui.painter().galley(pos2(text_x, y), g, t.on_bg);
+                    if ui
+                        .interact(box_rect.expand(4.0), Id::new(("read_task", b.line_start)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        toggled = Some(b.line_start);
+                    }
+                    y += h + line_h * 0.24;
+                } else {
+                    let g = inline_galley(ctx, text, text_w, body.clone(), base * 0.88, line_mul, t.on_bg, true, query, t);
+                    let h = g.size().y.max(line_h);
+                    if marker == "•" {
+                        ui.painter().circle_filled(
+                            pos2(left + indent + 4.0, y + line_h * 0.5),
+                            (base * 0.13).clamp(2.0, 3.4),
+                            t.accent,
+                        );
+                    } else {
+                        ui.painter().text(
+                            pos2(left + indent + 2.0, y + line_h * 0.5),
+                            Align2::LEFT_CENTER,
+                            marker,
+                            FontId::proportional(base * 0.9),
+                            t.accent,
+                        );
+                    }
+                    ui.painter().galley(pos2(text_x, y), g, t.on_bg);
+                    y += h + line_h * 0.24;
+                }
+            }
+            BlockKind::Quote(lines) => {
+                let text = lines.join("\n");
+                let g = inline_galley(
+                    ctx,
+                    &text,
+                    (width - 38.0).max(40.0),
+                    kai(base * 1.02),
+                    base * 0.88,
+                    line_mul * 1.02,
+                    t.on_surface_variant,
+                    true,
+                    query,
+                    t,
+                );
+                let pad_y = base * 0.55;
+                let h = g.size().y.max(line_h) + pad_y * 2.0;
+                let rect = Rect::from_min_size(pos2(left, y), Vec2::new(width, h));
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::same(5), rgba(t.primary, if t.is_dark { 26 } else { 18 }));
+                p.rect_filled(
+                    Rect::from_min_size(pos2(left, y + 2.0), Vec2::new(3.0, (h - 4.0).max(0.0))),
+                    CornerRadius::same(2),
+                    t.accent,
+                );
+                p.galley(pos2(left + 18.0, y + pad_y), g, t.on_surface_variant);
+                y += h + line_h * 0.42;
+            }
+            BlockKind::Code { lang, lines } => {
+                let pad_x = base * 0.9;
+                let pad_y = base * 0.7;
+                let code_lh = (base * line_mul * 0.84).max(base * 1.3);
+                let has_lang = !lang.trim().is_empty();
+                let top_extra = if has_lang { base * 1.15 } else { 0.0 };
+                let mut galleys: Vec<(Arc<Galley>, f32)> = Vec::with_capacity(lines.len());
+                let mut inner_h = 0.0;
+                for line in lines {
+                    let shown = if line.is_empty() { " " } else { line.as_str() };
+                    let g = plain_galley(ctx, shown, (width - pad_x * 2.0).max(40.0), mono.clone(), code_lh, t.on_bg, query, t);
+                    let gh = g.size().y.max(code_lh);
+                    inner_h += gh;
+                    galleys.push((g, gh));
+                }
+                if lines.is_empty() {
+                    inner_h = code_lh;
+                }
+                let h = inner_h + pad_y * 2.0 + top_extra;
+                let rect = Rect::from_min_size(pos2(left, y), Vec2::new(width, h));
+                let bg = if t.is_dark {
+                    Color32::from_rgb(20, 21, 23)
+                } else {
+                    Color32::from_rgb(244, 241, 236)
+                };
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::same(6), bg);
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, rgba(t.on_bg, if t.is_dark { 28 } else { 18 })),
+                    StrokeKind::Inside,
+                );
+                if has_lang {
+                    p.text(
+                        pos2(right - pad_x, y + base * 0.62),
+                        Align2::RIGHT_CENTER,
+                        lang.trim(),
+                        FontId::monospace(base * 0.68),
+                        t.date_text,
+                    );
+                }
+                let mut cy = y + pad_y + top_extra;
+                for (g, gh) in galleys {
+                    p.galley(pos2(left + pad_x, cy), g, t.on_bg);
+                    cy += gh;
+                }
+                y += h + line_h * 0.5;
+            }
+            BlockKind::Table { header, aligns, rows } => {
+                let ncol = header
+                    .len()
+                    .max(aligns.len())
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                    .max(1);
+                let cell_size = base * 0.92;
+                let cell_font = FontId::proportional(cell_size);
+                let head_font = bold(cell_size);
+                let cell_lh = (line_mul * cell_size).max(base * 1.35);
+                let pad_x = base * 0.62;
+                let pad_y = base * 0.4;
+                let cell_text = |row: &[String], c: usize| -> String { row.get(c).cloned().unwrap_or_default() };
+                let mut col_w = vec![base * 3.2; ncol];
+                for c in 0..ncol {
+                    let hg = plain_galley(ctx, &cell_text(header, c), f32::INFINITY, head_font.clone(), cell_lh, t.on_bg, "", t);
+                    col_w[c] = col_w[c].max(hg.size().x + pad_x * 2.0);
+                    for r in rows {
+                        let g = plain_galley(ctx, &cell_text(r, c), f32::INFINITY, cell_font.clone(), cell_lh, t.on_bg, "", t);
+                        col_w[c] = col_w[c].max(g.size().x + pad_x * 2.0);
+                    }
+                }
+                let natural: f32 = col_w.iter().sum();
+                if natural > width && natural > 0.0 {
+                    let k = width / natural;
+                    for w in col_w.iter_mut() {
+                        *w *= k;
+                    }
+                }
+                let total_w: f32 = col_w.iter().sum::<f32>().min(width);
+                let head_cells: Vec<Arc<Galley>> = (0..ncol)
+                    .map(|c| {
+                        let w = (col_w[c] - pad_x * 2.0).max(8.0);
+                        plain_galley(ctx, &cell_text(header, c), w, head_font.clone(), cell_lh, t.on_bg, query, t)
+                    })
+                    .collect();
+                let head_h = head_cells
+                    .iter()
+                    .map(|g| g.size().y)
+                    .fold(cell_lh, f32::max)
+                    + pad_y * 2.0;
+                let mut body_galleys: Vec<Vec<Arc<Galley>>> = Vec::new();
+                let mut row_heights: Vec<f32> = Vec::new();
+                for r in rows {
+                    let gs: Vec<Arc<Galley>> = (0..ncol)
+                        .map(|c| {
+                            let w = (col_w[c] - pad_x * 2.0).max(8.0);
+                            plain_galley(ctx, &cell_text(r, c), w, cell_font.clone(), cell_lh, t.on_bg, query, t)
+                        })
+                        .collect();
+                    let rh = gs.iter().map(|g| g.size().y).fold(cell_lh, f32::max) + pad_y * 2.0;
+                    row_heights.push(rh);
+                    body_galleys.push(gs);
+                }
+                let table_h = head_h + row_heights.iter().sum::<f32>();
+                let p = ui.painter();
+                let mut ry = y + head_h;
+                for (ri, gs) in body_galleys.iter().enumerate() {
+                    if ri % 2 == 1 {
+                        p.rect_filled(
+                            Rect::from_min_size(pos2(left, ry), Vec2::new(total_w, row_heights[ri])),
+                            CornerRadius::ZERO,
+                            rgba(t.on_bg, if t.is_dark { 10 } else { 6 }),
+                        );
+                    }
+                    let mut cx = left;
+                    for c in 0..ncol {
+                        let g = &gs[c];
+                        let align = aligns.get(c).copied().unwrap_or(MdAlign::Left);
+                        let gx = match align {
+                            MdAlign::Left => cx + pad_x,
+                            MdAlign::Center => cx + (col_w[c] - g.size().x) * 0.5,
+                            MdAlign::Right => cx + col_w[c] - pad_x - g.size().x,
+                        };
+                        p.galley(pos2(gx, ry + (row_heights[ri] - g.size().y) * 0.5), g.clone(), t.on_bg);
+                        cx += col_w[c];
+                    }
+                    ry += row_heights[ri];
+                }
+                let mut cx = left;
+                for c in 0..ncol {
+                    let g = &head_cells[c];
+                    let align = aligns.get(c).copied().unwrap_or(MdAlign::Left);
+                    let gx = match align {
+                        MdAlign::Left => cx + pad_x,
+                        MdAlign::Center => cx + (col_w[c] - g.size().x) * 0.5,
+                        MdAlign::Right => cx + col_w[c] - pad_x - g.size().x,
+                    };
+                    p.galley(pos2(gx, y + (head_h - g.size().y) * 0.5), g.clone(), t.on_bg);
+                    p.line_segment([pos2(cx, y), pos2(cx, y + table_h)], Stroke::new(1.0_f32, rgba(t.on_bg, 18)));
+                    cx += col_w[c];
+                }
+                let line_col = rgba(t.on_bg, if t.is_dark { 80 } else { 90 });
+                let soft = rgba(t.on_bg, if t.is_dark { 22 } else { 26 });
+                p.line_segment([pos2(left, y), pos2(left + total_w, y)], Stroke::new(1.2_f32, line_col));
+                p.line_segment([pos2(left, y + head_h), pos2(left + total_w, y + head_h)], Stroke::new(1.4_f32, line_col));
+                p.line_segment([pos2(left + total_w, y), pos2(left + total_w, y + table_h)], Stroke::new(1.0_f32, soft));
+                let mut hy = y + head_h;
+                for rh in &row_heights {
+                    hy += *rh;
+                    p.line_segment([pos2(left, hy), pos2(left + total_w, hy)], Stroke::new(1.0_f32, soft));
+                }
+                p.line_segment([pos2(left, y + table_h), pos2(left + total_w, y + table_h)], Stroke::new(1.2_f32, line_col));
+                y += table_h + line_h * 0.68;
+            }
+            BlockKind::Rule => {
+                y += line_h * 0.4;
+                ui.painter()
+                    .line_segment([pos2(left, y), pos2(right, y)], Stroke::new(1.1_f32, rgba(t.on_surface_variant, 100)));
+                y += line_h * 0.6 + 4.0;
+            }
+            BlockKind::Blank => {
+                y += line_h * 0.55;
+            }
+        }
+        let by_end = y;
+        if scroll_rect.is_none() {
+            if let Some(line) = scroll_line {
+                if line >= b.line_start && line < b.line_end.max(b.line_start + 1) {
+                    scroll_rect = Some(Rect::from_min_max(pos2(left, by_start), pos2(right, by_end.max(by_start + 1.0))));
                 }
             }
         }
+    }
 
-        // Esc：依次关闭最上层的重命名、设置或历史对话框（冲突框必须明确选择，不能用 Esc 跳过）
-        if self.conflict.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.rename.is_some() {
+    let total_h = (y - y0).max(1.0);
+    ui.allocate_space(Vec2::new(width, total_h));
+    let mut scrolled = false;
+    if let Some(r) = scroll_rect {
+        ui.scroll_to_rect(r.expand2(Vec2::new(0.0, base * line_mul * 2.0)), Some(Align::Center));
+        scrolled = true;
+    }
+    (scrolled, toggled)
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 系统关闭（Alt+F4 等）与自绘 × 共用同一条保存拦截；“关闭时最小化到托盘”改为隐藏窗口
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.flush_current().is_ok() {
+                if self.settings.close_to_tray && !self.force_close {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.report_close_blocked();
+            }
+        }
+
+        // 托盘“退出纸签”：保存后真正关闭（try_close 会置 force_close）
+        if tray::take_quit_request() {
+            self.try_close(ctx);
+        }
+
+        // Esc：依次关闭最上层的查找、重命名、设置、回收站或历史对话框（冲突框必须明确选择，不能用 Esc 跳过）
+        if self.conflict.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.find_open {
+                self.close_find();
+            } else if self.rename.is_some() {
                 self.rename = None;
             } else if self.settings_open {
                 self.settings_open = false;
+            } else if self.trash_open {
+                self.close_trash();
             } else if self.history_open {
                 self.close_history();
             }
@@ -2505,23 +4087,36 @@ impl eframe::App for App {
         let modal_open = self.conflict.is_some()
             || self.history_open
             || self.settings_open
-            || self.rename.is_some();
+            || self.rename.is_some()
+            || self.trash_open;
+
+        // 托盘“新建便签”：没有模态框时新建一张并显示窗口
+        if tray::take_new_note_request() && !modal_open && self.conflict.is_none() {
+            if self.flush_current().is_ok() {
+                self.create("未命名便签", None);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            }
+        }
+
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+        if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
             if modal_open {
                 self.notify("请先处理当前对话框");
             } else {
                 self.save_now_explicit();
             }
         }
-        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::N)) {
             self.create("未命名便签", None);
         }
-        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::E)) {
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::E)) {
             self.read_mode = !self.read_mode;
         }
-        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::K)) {
             ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
+        }
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::F)) {
+            self.open_find(ctx);
         }
 
         // 450ms 防抖自动保存；失败后保留 dirty，2 秒后再试
@@ -2532,7 +4127,7 @@ impl eframe::App for App {
             }
         }
 
-        // 确认删除 4 秒过期、撤销条 8 秒过期
+        // 确认删除 4 秒过期、撤销条 8 秒过期、回收站二段确认 4 秒过期
         let now = Instant::now();
         if let Some(until) = self.confirm_delete_until {
             if now >= until {
@@ -2542,6 +4137,16 @@ impl eframe::App for App {
         if let Some((_, at)) = &self.undo_delete {
             if at.elapsed().as_secs() >= 8 {
                 self.undo_delete = None;
+            }
+        }
+        if let Some((_, until)) = &self.trash_confirm_delete {
+            if now >= *until {
+                self.trash_confirm_delete = None;
+            }
+        }
+        if let Some(until) = self.trash_confirm_empty_until {
+            if now >= until {
+                self.trash_confirm_empty_until = None;
             }
         }
 
@@ -2579,9 +4184,11 @@ impl eframe::App for App {
         // 自绘窗口标题栏：右上角三大金刚键 + 置顶（拖拽/双击最大化也在这里统一处理）
         self.render_window_chrome(ctx);
 
-        // 模态框与浮动提示（后画的在上层）
+        // 文内查找条（非模态）与模态框（后画的在上层）
+        self.render_find(ctx);
         self.render_conflict(ctx);
         self.render_settings(ctx);
+        self.render_trash(ctx);
         self.render_rename(ctx);
         self.render_history(ctx);
         self.render_undo_bar(ctx);
@@ -2590,7 +4197,7 @@ impl eframe::App for App {
             if at.elapsed().as_millis() < 2200 {
                 let toast_rect = Rect::from_min_size(pos2(screen.center().x - 150.0, screen.bottom() - 48.0), Vec2::new(300.0, 32.0));
                 ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("toast")))
-                    .rect_filled(toast_rect, CornerRadius::same(5), rgba(t.on_bg, 238));
+                    .rect_filled(toast_rect, CornerRadius::same(7), rgba(t.on_bg, 238));
                 ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("toast")))
                     .text(toast_rect.center(), egui::Align2::CENTER_CENTER, cut(msg, 34), FontId::proportional(11.5), t.bg);
             } else {
@@ -2611,6 +4218,14 @@ impl eframe::App for App {
         }
         if let Some((_, at)) = &self.undo_delete {
             let rem = 8000u64.saturating_sub(at.elapsed().as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        if let Some((_, until)) = &self.trash_confirm_delete {
+            let rem = (until.saturating_duration_since(Instant::now()).as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        if let Some(until) = self.trash_confirm_empty_until {
+            let rem = (until.saturating_duration_since(Instant::now()).as_millis() as u64).max(16);
             wait_ms = wait_ms.min(rem);
         }
         if let Some((_, at)) = &self.toast {
@@ -2642,6 +4257,8 @@ fn main() -> eframe::Result {
     let Some(_instance_guard) = single_instance::acquire(&instance_name) else {
         return Ok(());
     };
+    // 系统托盘：左键恢复窗口，右键菜单可打开 / 新建便签 / 退出（退出仍走保存拦截）
+    tray::spawn();
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
@@ -2649,7 +4266,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 560.0])
             .with_decorations(false)
             .with_active(test_theme().is_none())
-            .with_window_level(WindowLevel::Normal),
+            .with_window_level(WindowLevel::Normal)
+            .with_app_id("zhiqian.notes")
+            .with_icon(assets::icon_data()),
         ..Default::default()
     };
     eframe::run_native(
@@ -3036,16 +4655,16 @@ mod app_tests {
         assert_eq!(app.theme().name, THEMES[2].name);
         assert_eq!(storage.load_settings().theme, 2);
         let reloaded = App::from_storage(&ctx2, storage.clone());
-        assert_eq!(reloaded.theme_idx, 2, "theme survives a restart");
+        assert_eq!(reloaded.settings.theme, 2, "theme survives a restart");
         assert_eq!(reloaded.current, before);
 
         // Switching notes never changes the global theme anymore.
         app.open("关于笔记方式的一点想法.md");
-        assert_eq!(app.theme_idx, 2);
+        assert_eq!(app.settings.theme, 2);
         app.activate_note(&app.notes[0].clone());
-        assert_eq!(app.theme_idx, 2);
+        assert_eq!(app.settings.theme, 2);
         app.set_theme(9);
-        assert_eq!(app.theme_idx, 2, "out-of-range themes are ignored");
+        assert_eq!(app.settings.theme, 2, "out-of-range themes are ignored");
     }
 
     #[test]
@@ -3080,5 +4699,127 @@ mod app_tests {
                 ratio
             );
         }
+    }
+
+    #[test]
+    fn typography_and_tray_settings_persist_and_update_live() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        app.change_settings(|s| {
+            s.font_size = 2;
+            s.line_height = 0;
+            s.content_width = 2;
+            s.show_shortcuts = false;
+            s.minimize_to_tray = true;
+            s.close_to_tray = true;
+        });
+        assert_eq!(app.settings.font_px(), FONT_SIZE_CHOICES[2]);
+        assert_eq!(app.settings.line_mul(), LINE_HEIGHT_CHOICES[0]);
+        assert_eq!(app.settings.content_max_width(), CONTENT_WIDTH_CHOICES[2]);
+        let saved = storage.load_settings();
+        assert_eq!(saved.font_size, 2);
+        assert_eq!(saved.line_height, 0);
+        assert_eq!(saved.content_width, 2);
+        assert!(!saved.show_shortcuts && saved.minimize_to_tray && saved.close_to_tray);
+
+        // Out-of-range values are clamped before saving instead of breaking the UI.
+        app.change_settings(|s| {
+            s.font_size = 99;
+            s.line_height = 99;
+            s.content_width = 99;
+        });
+        assert_eq!(app.settings.font_size, 2);
+        assert_eq!(app.settings.content_max_width(), CONTENT_WIDTH_CHOICES[2]);
+        let ctx2 = Context::default();
+        let reloaded = App::from_storage(&ctx2, storage.clone());
+        assert_eq!(reloaded.settings.font_size, 2);
+        assert!(reloaded.settings.close_to_tray && reloaded.settings.minimize_to_tray);
+        assert!(!reloaded.settings.show_shortcuts);
+    }
+
+    #[test]
+    fn enter_on_a_list_line_continues_tasks_bullets_and_numbers() {
+        // Task item: Enter at the end of "买牛奶" appends a fresh "- [ ] ".
+        let (text, cur) = try_continue_list("- [ ] 买牛奶", "- [ ] 买牛奶\n", 10).unwrap();
+        assert_eq!(text, "- [ ] 买牛奶\n- [ ] ");
+        assert_eq!(cur, 16);
+        // Bullet list repeats its marker.
+        let (text, cur) = try_continue_list("hello\n- item", "hello\n- item\n", 13).unwrap();
+        assert_eq!(text, "hello\n- item\n- ");
+        assert_eq!(cur, 15);
+        // Ordered list increments.
+        let (text, cur) = try_continue_list("1. first", "1. first\n", 9).unwrap();
+        assert_eq!(text, "1. first\n2. ");
+        assert_eq!(cur, 12);
+        // Enter on an empty list item exits the list (marker removed, blank line kept).
+        let (text, cur) = try_continue_list("- [ ] ", "- [ ] \n", 7).unwrap();
+        assert_eq!(text, "\n");
+        assert_eq!(cur, 1);
+        // Plain lines and non-newline edits are left alone.
+        assert!(try_continue_list("plain", "plain\n", 6).is_none());
+        assert!(try_continue_list("- item", "- item!", 7).is_none());
+    }
+
+    #[test]
+    fn find_matches_step_and_wrap_across_the_note() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        app.content = "# 今日必做\n\nalpha Beta alpha\n".into();
+        app.find_open = true;
+        app.find_query = "ALPHA".into();
+        let m = app.find_matches_now();
+        assert_eq!(m.len(), 2);
+        assert_eq!(app.find_index, 0);
+        app.find_pending_scroll = false;
+        app.find_step(true);
+        assert_eq!(app.find_index, 1);
+        assert!(app.find_pending_scroll);
+        app.find_step(true);
+        assert_eq!(app.find_index, 0, "search wraps around");
+        app.find_step(false);
+        assert_eq!(app.find_index, 1, "reverse search wraps backwards");
+        app.close_find();
+        assert!(!app.find_open && app.find_query.is_empty());
+        assert!(app.find_matches_now().is_empty());
+    }
+
+    #[test]
+    fn trash_page_restores_deletes_and_empties_entries() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let other = "关于笔记方式的一点想法.md";
+        app.delete_note_by_path(other);
+        app.open_trash();
+        assert!(app.trash_open);
+        assert_eq!(app.trash_entries.len(), 1);
+        let id = app.trash_entries[0].id.clone();
+        assert_eq!(app.trash_entries[0].original_rel, other);
+
+        app.trash_confirm_delete = Some((id.clone(), Instant::now() + Duration::from_secs(4)));
+        app.restore_trash_entry(&id);
+        assert!(vault.root.join(other).exists());
+        assert!(app.notes.iter().any(|n| n.path == other));
+        assert!(app.trash_entries.is_empty());
+        assert_eq!(app.trash_count, 0);
+        assert!(app.undo_delete.is_none(), "restoring clears the matching undo entry");
+
+        app.delete_note_by_path(other);
+        app.reload_trash();
+        let id = app.trash_entries[0].id.clone();
+        app.delete_trash_entry(&id);
+        assert!(app.trash_entries.is_empty());
+        assert!(!vault.root.join(".zhiqian/trash").join(&id).exists());
+
+        let recreated = app.storage.create_note("", "关于笔记方式的一点想法", FIXTURE_IDEA).unwrap();
+        app.notes.push(recreated);
+        app.delete_note_by_path(other);
+        app.reload_trash();
+        assert_eq!(app.trash_entries.len(), 1);
+        app.empty_trash_all();
+        assert!(app.trash_entries.is_empty());
+        assert_eq!(app.trash_count, 0);
+        assert!(app.trash_open, "emptying keeps the trash page open with its empty state");
+        app.close_trash();
+        assert!(!app.trash_open);
     }
 }

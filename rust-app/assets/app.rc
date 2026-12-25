@@ -1,0 +1,2 @@
+// Windows resource script: application icon (used by Explorer / shortcuts).
+1 ICON "assets/app.ico"

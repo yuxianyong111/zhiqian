@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW (windres/gcc for embedding the exe icon)
+        run: choco install mingw --no-progress -y
+        shell: pwsh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test and build release exe
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File rust-app\build-release.ps1 -Test -Install
+        shell: pwsh
+
+      - name: Build installer
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipBuild
+        shell: pwsh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhiqian-windows
+          path: |
+            纸签.exe
+            纸签安装包.exe
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            纸签.exe
+            纸签安装包.exe

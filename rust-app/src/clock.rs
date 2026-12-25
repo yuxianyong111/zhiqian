@@ -142,8 +142,61 @@ pub fn display_stamp(prefix: &str) -> Option<String> {
     ))
 }
 
-/// Short relative time for the sidebar. Future timestamps (clock skew) count as
-/// "刚刚" instead of wrapping around.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    // Inverse of `civil_from_days` (Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Current local timezone offset in milliseconds, rounded to the minute.
+fn local_offset_ms() -> i64 {
+    let now = now_ms();
+    let l = local_now();
+    let local_pseudo_utc = days_from_civil(l.year as i64, l.month, l.day) * 86_400_000
+        + (l.hour as i64) * 3_600_000
+        + (l.minute as i64) * 60_000
+        + (l.second as i64) * 1_000
+        + l.millis as i64;
+    let raw = local_pseudo_utc - now as i64;
+    ((raw + 30_000).div_euclid(60_000)) * 60_000
+}
+
+fn local_from_unix_ms(ms: u64, offset_ms: i64) -> LocalDateTime {
+    let shifted = (ms as i64 + offset_ms).max(0) as u64;
+    from_unix_ms(shifted)
+}
+
+/// "MM-DD" in local time (for the sidebar date stamp).
+pub fn month_day_at(ts_ms: u64, offset_ms: i64) -> String {
+    let d = local_from_unix_ms(ts_ms, offset_ms);
+    format!("{:02}-{:02}", d.month, d.day)
+}
+
+pub fn month_day(ts_ms: u64) -> String {
+    month_day_at(ts_ms, local_offset_ms())
+}
+
+/// "YYYY-MM-DD HH:MM" in local time (tooltips, trash and history labels).
+pub fn datetime_at(ts_ms: u64, offset_ms: i64) -> String {
+    let d = local_from_unix_ms(ts_ms, offset_ms);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        d.year, d.month, d.day, d.hour, d.minute
+    )
+}
+
+pub fn format_datetime(ts_ms: u64) -> String {
+    datetime_at(ts_ms, local_offset_ms())
+}
+
+/// Short relative time. Kept for callers that still want it; the sidebar now
+/// shows the month/day instead so notes can be located by the day they were written.
+#[allow(dead_code)]
 pub fn human_time(ts: u64) -> String {
     let diff = now_ms().saturating_sub(ts);
     if diff < 60_000 {
@@ -183,6 +236,26 @@ mod tests {
         assert_eq!(display_stamp("20261225-091230-123-0004"), Some("2026-12-25 09:12:30".into()));
         assert_eq!(display_stamp("not-a-stamp"), None);
         assert_eq!(display_stamp("2026122-091230-123"), None);
+    }
+
+    #[test]
+    fn month_day_and_datetime_apply_timezone_offset() {
+        // 2026-12-24 16:30:00 UTC is 2026-12-25 00:30 in UTC+8.
+        let ts = days_from_civil(2026, 12, 24) as u64 * 86_400_000 + 16 * 3_600_000 + 30 * 60_000;
+        assert_eq!(month_day_at(ts, 8 * 3_600_000), "12-25");
+        assert_eq!(datetime_at(ts, 8 * 3_600_000), "2026-12-25 00:30");
+        assert_eq!(month_day_at(ts, -5 * 3_600_000), "12-24");
+        assert_eq!(datetime_at(ts, 0), "2026-12-24 16:30");
+        // Pre-epoch guard: a huge negative offset never wraps around.
+        assert_eq!(month_day_at(0, -86_400_000), "01-01");
+    }
+
+    #[test]
+    fn local_month_day_matches_local_clock() {
+        let now = local_now();
+        assert_eq!(month_day(now_ms()), format!("{:02}-{:02}", now.month, now.day));
+        let full = format_datetime(now_ms());
+        assert_eq!(full, format!("{:04}-{:02}-{:02} {:02}:{:02}", now.year, now.month, now.day, now.hour, now.minute));
     }
 
     #[test]

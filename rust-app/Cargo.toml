@@ -1,7 +1,10 @@
 [package]
 name = "zhiqian"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "纸签 — 本地优先的极简 Markdown 便签（Rust + egui）"
+license = "MIT"
+build = "build.rs"
 
 [[bin]]
 name = "zhiqian"

@@ -1,0 +1,171 @@
+# 架构说明
+
+纸签是一个单二进制 Windows 桌面应用：`rust-app/src/main.rs` 负责界面与交互，其余模块
+聚焦在可单测的纯逻辑与系统集成上。本文说明各模块职责、数据流与几个关键设计决策。
+
+## 1. 模块划分
+
+```
+src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快照 / 回收站 / 设置
+              ├─ markdown.rs ─ 块解析 / 搜索 / 列表续写 / 网址粘贴（纯函数，无 UI 依赖）
+              ├─ tray.rs ───── Win32 托盘图标、右键菜单、隐藏消息窗口（独立线程）
+              ├─ assets.rs ─── 内置 logo RGBA / 窗口图标
+              ├─ clock.rs ──── 本地时间、MM-DD / YYYY-MM-DD HH:MM / 时间戳
+              ├─ diff.rs ───── 历史版本的行级差异（LCS 风格）
+              └─ single_instance.rs ─ 命名互斥体，重复启动时唤起已有窗口
+```
+
+| 模块 | 是否依赖 egui | 职责 |
+| --- | --- | --- |
+| `markdown.rs` | 否 | `parse_blocks` 保守块解析；`find_matches` ASCII 大小写不敏感非重叠搜索；`paste_url_into` 网址粘贴；`apply_list_continuation` 列表续写；字符/字节/行号换算 |
+| `storage.rs` | 否 | `Storage`：笔记列表、读取、创建、原子保存、历史、重命名、回收站、设置；`Settings` 持久化与夹紧 |
+| `clock.rs` | 否 | 本地时区换算与时间格式化，免去 chrono 依赖 |
+| `diff.rs` | 否 | 历史对比计算 |
+| `tray.rs` | 否（Win32 FFI） | 托盘图标与消息循环 |
+| `assets.rs` | 是（仅 `IconData`/`ColorImage` 类型） | 内置 RGBA 资源与颜色图像构造 |
+| `main.rs` | 是 | 主题、字体、Markdown 排版与绘制、所有界面与交互、自动保存与冲突流程、对话框、查找、回收站页面、启动入口 |
+
+## 2. 数据模型与磁盘布局
+
+```
+<笔记目录>/                       默认 %USERPROFILE%\Documents\纸签笔记
+├── <标题>.md                     每篇便签一个 UTF-8 Markdown 文件
+└── .zhiqian/
+    ├── settings.json             Settings
+    ├── initialized               初始化为 v2 的标记
+    ├── history/<rel>.d/<ts>.md  保存前对旧内容的快照，最多 HISTORY_LIMIT=20 份
+    └── trash/<id>/
+        ├── meta.json            TrashMeta { original_rel, file_name, deleted_at }
+        └── <file_name>          被删便签本体
+```
+
+- 笔记路径支持根目录与旧版子目录（兼容迁移），`safe_path` 拒绝任何路径穿越。
+- 文件写入使用**同目录临时文件 + 原子替换**（`atomic_write`），保留上一版本到历史。
+- `Settings`：
+
+```json
+{
+  "theme": 0,
+  "font_size": 1,
+  "line_height": 1,
+  "content_width": 1,
+  "show_shortcuts": true,
+  "minimize_to_tray": false,
+  "close_to_tray": false
+}
+```
+
+`#[serde(default)]` 保证旧文件缺字段时取默认值；`sanitize()` 把所有索引夹在合法范围
+（`theme` 0..4，其余三档 0..2）。三档对应常量：`FONT_SIZE_CHOICES = [14.0, 16.0, 18.5]`、
+`LINE_HEIGHT_CHOICES = [1.65, 1.95, 2.3]`、`CONTENT_WIDTH_CHOICES = [Some(560), Some(720), None]`。
+
+## 3. 保存、冲突与历史
+
+```
+用户输入 → content 变更 → mark_dirty() → dirty_since = Some(now)
+                                   │
+每次 update()：dirty 且无冲突 ── 450 ms（失败后 2 s）→ flush_current()
+                                   │
+        storage.check_external(rel, baseline) 与上次读取的磁盘签名比较
+          ├─ 无变化 → save_note 原子写入 + 旧内容写入历史 → dirty 清除
+          ├─ 磁盘被外部修改（或删除）→ 进入 Conflict 对话框，暂停自动保存
+          └─ 写入失败 → 保留 dirty，记录 last_error，2 s 后重试
+```
+
+冲突对话框提供三种处理：**保留我的草稿**（先把磁盘版本存为历史再覆盖）、**采用磁盘版本**
+（丢弃草稿）、**另存副本**（不覆盖任何一方）。关闭窗口 / 托盘退出 / 删除 / 切换便签前都会先
+`flush_current()`；保存失败或存在冲突时取消关闭并提示。
+
+## 4. 编辑视图的排版不变量
+
+`md_galley` 把 Markdown 排成 egui 的 `LayoutJob`，再交给 `TextEdit` 作为 layouter。关键约束：
+
+> **编辑模式下，galley 文本与源文本必须逐字节一致。**
+
+因此所有标记（`# `、`**`、`` ` ``、`[文字](url)` 的括号与 URL、待办前缀 `- [ ] `、`---`）
+都仍然写入 job，只是通过颜色（变暗 / 透明）和字号隐藏起来。这样 egui 的光标、选区、撤销、
+IME 全部直接工作在原始 `.md` 文本上，不需要维护“显示文本 ↔ 源文本”的映射。
+
+装饰层在 `TextEdit::show` 之后单独绘制：
+
+- 待办方框：用 `galley.pos_from_cursor(CCursor::new(line_start_char + 6))` 找出隐藏前缀
+  的宽度，把方框画在前缀区域中央；点击通过 `ui.interact` 叠加，再调用
+  `toggle_task_in_content` 改源文本。
+- 分隔线 `---`：同法定位该行中心画横线。
+- 文内查找：`highlight_job` 在 job 完成后按字节区间拆分 `LayoutSection` 给匹配加背景；
+  跳转时用 `galley.pos_from_cursor` 取目标行矩形并 `ui.scroll_to_rect` 居中。
+- 输入法组的文本（例如带声调拼音）也会进入 `TextEdit`，展开后的全文在 `content` 中，
+  因此同样遵循源文本坐标。
+
+阅读视图使用同一套 `push_inline`，但 `compact_links = true`：丢弃标记只保留可见内容，
+然后由 `paint_read_blocks` 对 `markdown::parse_blocks` 的结果逐块排版（表头加粗无底色、
+斑马行、代码块圆角底色、引用左侧色条）。
+
+## 5. 编辑小便利的实现
+
+- **列表续写**：`TextEdit` 在按 Enter 后插入一个 `\n`。当帧比较 `now.len() == prev.len() + 1`
+  且删去光标前那个换行后与 `prev` 完全一致，说明是纯换行插入；再调用
+  `markdown::apply_list_continuation(now, cursor_char)`：任务行续 `- [ ] `、任务完成状态续
+  未勾选、无序列表重复标记、有序列表数字 +1；若当前项内容为空则去掉上一行标记退出列表。
+  随后用 `TextEdit::load_state / store_state` 把光标设到新标记末尾。
+- **网址粘贴**：在 `render_stage` 渲染编辑器之前拦截 `Event::Paste`。若剪贴板是单个
+  `http(s)` 网址，用 `editor_sel`（每帧由 `TextEditOutput.cursor_range` 更新，字符索引）
+  调用 `markdown::paste_url_into` 改写 `content`，从 `events` 中移除该粘贴事件，并写回
+  选区（无选区时选中“链接文字”）。不满足条件则放行给 `TextEdit` 默认粘贴。
+- **文内查找**：`render_find` 是非模态 `Area`，不阻塞编辑器输入；`find_index` 在
+  `find_step` 中循环取模；`find_pending_scroll` 触发下一帧在编辑/阅读视图里滚动到匹配行。
+
+## 6. 回收站
+
+- 删除：`delete_note` 把文件移动（同盘 rename）到 `.zhiqian/trash/<id>/` 并写 `meta.json`，
+  id 为时间戳 + 自增序号；`TrashEntry` 包含 `display_name / original_rel / deleted_at / size`。
+- 界面：`render_trash` 列出条目，支持恢复、彻底删除、清空；危险操作需要 4 秒内二次点击确认。
+- 自动清理：`Storage::initialize` 每次启动调用 `purge_trash_older_than(30)`；同时保留
+  `purge_trash_before(cutoff_ms)` 供后续定时任务使用。
+- 仍保留 8 秒撤销条 `undo_delete`；若该条目已在回收站页被恢复或彻底删除，撤销条同步清空。
+- 恢复遵循 `safe_path`：原位置被占用或无效时返回错误并在页面上显示，不覆盖现有文件。
+
+## 7. 托盘与窗口生命周期
+
+- `tray::spawn()` 在 `main()` 中、创建主窗口前启动一个名为 `zhiqian-tray` 的线程。
+- 线程注册类 `ZhiqianTrayWindowV1`，创建隐藏窗口，用 `Shell_NotifyIconW(NIM_ADD)` 添加图标；
+  `TaskbarCreated` 消息到达时重新添加（explorer 重启）。
+- 图标通过 `icon_from_rgba(48, ICON_RGBA)` 在运行时由裸 RGBA 构造 `HICON`（`CreateIconIndirect`），
+  不依赖资源节；`build.rs` 只负责把 `app.ico` 嵌进 exe 供资源管理器/快捷方式显示。
+- 菜单命令与 UI 线程通过原子标志交接：`NEW_NOTE`、`QUIT`。UI 线程每帧轮询
+  `take_quit_request()` / `take_new_note_request()`；退出调用 `try_close`（保存后发送
+  `ViewportCommand::Close` 并置 `force_close = true`），因此不会被“关闭时最小化到托盘”拦截。
+- 关闭行为：
+  - 点击自绘 × / Alt+F4：若 `close_to_tray` 为真，保存成功后 `CancelClose + Visible(false)`；
+  - 最小化按钮：若 `minimize_to_tray` 为真，`Visible(false)`，否则系统最小化；
+  - 托盘“退出纸签”/ 托盘“新建便签”：分别触发保存后退出、保存后新建。
+- 窗口 `ViewportBuilder` 设置无边框、`with_icon(assets::icon_data())`（由 256×256 裸 RGBA 构造），
+  标题固定为“纸签”，托盘线程用 `FindWindowW("纸签")` 恢复窗口。
+
+## 8. 安装包与卸载
+
+```
+rust-app/build-release.ps1    → 纸签.exe（release，内嵌 app.ico）
+tools/build-installer.ps1     → IExpress SED → 纸签安装包.exe（自解压，内嵌 install.cmd/install.ps1/uninstall.ps1/zhiqian.exe）
+         │ 双击 /Q
+         ▼
+install.cmd → powershell -File install.ps1
+   ├─ 检测正在运行的纸签（请用户先从托盘退出）
+   ├─ 复制到 %LOCALAPPDATA%\Programs\Zhiqian\{Zhiqian.exe, uninstall.ps1}
+   ├─ 桌面 / 开始菜单快捷方式（WScript.Shell）
+   ├─ HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zhiqian（应用和功能）
+   └─ 启动纸签
+uninstall.ps1：确认 → 尝试优雅关闭 → 删除快捷方式与卸载项 → 删除程序目录（不动笔记）
+```
+
+选择 IExpress + 脚本而不是 MSI/NSIS 的原因：Windows 自带、零额外构建依赖、无需管理员权限。
+安装脚本支持环境变量覆盖路径（`ZHIQIAN_INSTALL_DIR`、`ZHIQIAN_DESKTOP_DIR`、
+`ZHIQIAN_STARTMENU_DIR`、`ZHIQIAN_NO_LAUNCH`、`ZHIQIAN_NO_REGISTRY`）以便自动化测试。
+
+## 9. 已知取舍
+
+- 阅读视图的链接只做样式展示，不调用系统浏览器（保持零外部动作；可后续按需添加）。
+- 表格超宽时会按比例压缩列宽并换行，不提供横向滚动。
+- 图标资源以裸 RGBA 形式提交（`assets/icon_*.rgba`），便于无依赖运行时加载；`app.ico` 与
+  `logo.png` 同目录保存。完整生成脚本是 `tools/make_icons.py`。
+- 设置对话框内容较长时使用内部滚动，窗口高度上限随屏幕高度收缩。

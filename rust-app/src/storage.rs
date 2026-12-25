@@ -80,9 +80,13 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug)]
 pub struct TrashEntry {
     pub id: String,
-    #[allow(dead_code)] // kept for callers that show where a trashed note came from
+    /// Vault-relative path the note will be restored to.
     pub original_rel: String,
     pub display_name: String,
+    /// Unix milliseconds when the note was moved to the trash.
+    pub deleted_at: u64,
+    /// Size of the trashed `.md` file in bytes.
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,15 +104,70 @@ struct TrashMeta {
     deleted_at: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// How long a note may sit in `.zhiqian/trash/` before startup cleans it up.
+pub const TRASH_TTL_DAYS: u64 = 30;
+
+/// Three-step choices exposed in Settings → 显示与排版.
+pub const FONT_SIZE_CHOICES: [f32; 3] = [14.0, 16.0, 18.5];
+pub const LINE_HEIGHT_CHOICES: [f32; 3] = [1.65, 1.95, 2.3];
+/// `None` means "fill the stage" (no max width).
+pub const CONTENT_WIDTH_CHOICES: [Option<f32>; 3] = [Some(560.0), Some(720.0), None];
+pub const TIER_LABELS: [&str; 3] = ["小", "中", "大"];
+pub const LINE_LABELS: [&str; 3] = ["紧凑", "标准", "宽松"];
+pub const WIDTH_LABELS: [&str; 3] = ["窄", "适中", "铺满"];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Settings {
-    /// Index into the app's built-in themes; clamped by the UI on load.
+    /// Index into the app's built-in themes; clamped by `sanitize` on load.
     pub theme: usize,
+    /// Index into `FONT_SIZE_CHOICES`.
+    pub font_size: usize,
+    /// Index into `LINE_HEIGHT_CHOICES`.
+    pub line_height: usize,
+    /// Index into `CONTENT_WIDTH_CHOICES`.
+    pub content_width: usize,
+    /// Show the shortcut reminder in the bottom-right corner of the paper.
+    pub show_shortcuts: bool,
+    /// Minimizing hides the window to the system tray instead of the taskbar.
+    pub minimize_to_tray: bool,
+    /// Closing the window (X / Alt+F4) hides to tray; quit from the tray menu.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: 0 }
+        Self {
+            theme: 0,
+            font_size: 1,
+            line_height: 1,
+            content_width: 1,
+            show_shortcuts: true,
+            minimize_to_tray: false,
+            close_to_tray: false,
+        }
+    }
+}
+
+impl Settings {
+    /// Clamp every tier index into range so a hand-edited JSON can't panic the UI.
+    pub fn sanitize(&mut self) {
+        self.theme = self.theme.min(4);
+        self.font_size = self.font_size.min(FONT_SIZE_CHOICES.len() - 1);
+        self.line_height = self.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
+        self.content_width = self.content_width.min(CONTENT_WIDTH_CHOICES.len() - 1);
+    }
+
+    pub fn font_px(&self) -> f32 {
+        FONT_SIZE_CHOICES[self.font_size.min(FONT_SIZE_CHOICES.len() - 1)]
+    }
+
+    pub fn line_mul(&self) -> f32 {
+        LINE_HEIGHT_CHOICES[self.line_height.min(LINE_HEIGHT_CHOICES.len() - 1)]
+    }
+
+    pub fn content_max_width(&self) -> Option<f32> {
+        CONTENT_WIDTH_CHOICES[self.content_width.min(CONTENT_WIDTH_CHOICES.len() - 1)]
     }
 }
 
@@ -175,6 +234,8 @@ impl Storage {
         if !marker.exists() {
             atomic_write(&marker, b"v2\n")?;
         }
+        // Notes older than 30 days in the trash are cleaned up on every startup.
+        let _ = self.purge_trash_older_than(TRASH_TTL_DAYS);
         Ok(())
     }
 
@@ -198,14 +259,18 @@ impl Storage {
     /// App-wide preferences. Missing or unreadable files fall back to defaults
     /// so a damaged settings file can never block startup.
     pub fn load_settings(&self) -> Settings {
-        fs::read_to_string(self.settings_file())
+        let mut settings = fs::read_to_string(self.settings_file())
             .ok()
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.sanitize();
+        settings
     }
 
     pub fn save_settings(&self, settings: &Settings) -> SResult<()> {
-        let json = serde_json::to_vec_pretty(settings)
+        let mut clean = settings.clone();
+        clean.sanitize();
+        let json = serde_json::to_vec_pretty(&clean)
             .map_err(|e| StorageError::msg("保存设置", &self.settings_file(), e.to_string()))?;
         atomic_write(&self.settings_file(), &json)
     }
@@ -550,7 +615,110 @@ impl Storage {
             let _ = fs::remove_dir_all(&dir);
             return Err(e);
         }
-        Ok(TrashEntry { id, original_rel: meta.original_rel, display_name })
+        let size = fs::metadata(self.trash_root().join(&id).join(&file_name))
+            .map(|m| m.len())
+            .unwrap_or(original_content.len() as u64);
+        Ok(TrashEntry { id, original_rel: meta.original_rel, display_name, deleted_at: meta.deleted_at, size })
+    }
+
+    /// Validate a trash id and return its directory. Rejects path escapes.
+    fn trash_dir(&self, id: &str) -> SResult<PathBuf> {
+        if id.is_empty()
+            || id.starts_with('.')
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || id.contains(':')
+        {
+            return Err(StorageError::msg("回收站", &self.trash_root(), "无效的回收站条目编号"));
+        }
+        Ok(self.trash_root().join(id))
+    }
+
+    fn read_trash_entry(root: &Path, id: &str) -> Option<TrashEntry> {
+        let dir = root.join(id);
+        let raw = fs::read_to_string(dir.join("meta.json")).ok()?;
+        let meta: TrashMeta = serde_json::from_str(&raw).ok()?;
+        let file = dir.join(&meta.file_name);
+        let size = fs::metadata(&file).ok()?.len();
+        let content = fs::read_to_string(&file).unwrap_or_default();
+        let display_name = display_title(&content, &stem_of(&meta.original_rel));
+        Some(TrashEntry {
+            id: id.to_string(),
+            original_rel: meta.original_rel,
+            display_name,
+            deleted_at: meta.deleted_at,
+            size,
+        })
+    }
+
+    fn trash_ids(&self) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(self.trash_root()) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|id| !id.starts_with('.'))
+            .collect();
+        ids.sort();
+        ids.reverse(); // stamp-named ids sort newest first
+        ids
+    }
+
+    /// Every recoverable note in the trash, newest deletion first. Malformed
+    /// entries are skipped instead of blocking the trash dialog.
+    pub fn list_trash(&self) -> Vec<TrashEntry> {
+        let root = self.trash_root();
+        let mut entries: Vec<TrashEntry> = self
+            .trash_ids()
+            .iter()
+            .filter_map(|id| Self::read_trash_entry(&root, id))
+            .collect();
+        entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then_with(|| b.id.cmp(&a.id)));
+        entries
+    }
+
+    /// Permanently remove one trashed note. Nothing outside `.zhiqian/trash/`
+    /// is ever touched.
+    pub fn delete_trash_forever(&self, id: &str) -> SResult<()> {
+        let dir = self.trash_dir(id)?;
+        if !dir.is_dir() {
+            return Err(StorageError::msg("彻底删除", &dir, "条目已不存在"));
+        }
+        fs::remove_dir_all(&dir).map_err(|e| StorageError::io("彻底删除", &dir, e))
+    }
+
+    /// Permanently remove everything in the trash; returns how many entries were removed.
+    pub fn empty_trash(&self) -> SResult<usize> {
+        let mut removed = 0;
+        for id in self.trash_ids() {
+            if self.delete_trash_forever(&id).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove trashed notes whose deletion time is older than `cutoff_ms`.
+    pub fn purge_trash_before(&self, cutoff_ms: u64) -> usize {
+        let root = self.trash_root();
+        let mut removed = 0;
+        for id in self.trash_ids() {
+            let Some(entry) = Self::read_trash_entry(&root, &id) else {
+                continue;
+            };
+            if entry.deleted_at < cutoff_ms && fs::remove_dir_all(root.join(&id)).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn purge_trash_older_than(&self, days: u64) -> usize {
+        let cutoff = clock::now_ms().saturating_sub(days.saturating_mul(86_400_000));
+        self.purge_trash_before(cutoff)
     }
 
     /// Undo a deletion made by `delete_note`. Refuses to overwrite a note that
@@ -917,15 +1085,45 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_and_bad_file_falls_back_to_default() {
+    fn settings_round_trip_old_files_and_bad_json_fall_back_safely() {
         let vault = TempVault::new();
         let storage = vault.storage();
         storage.initialize().unwrap();
-        assert_eq!(storage.load_settings().theme, 0);
-        storage.save_settings(&Settings { theme: 3 }).unwrap();
-        assert_eq!(storage.load_settings().theme, 3);
+        let defaults = storage.load_settings();
+        assert_eq!(defaults.theme, 0);
+        assert_eq!((defaults.font_size, defaults.line_height, defaults.content_width), (1, 1, 1));
+        assert!(defaults.show_shortcuts);
+        assert!(!defaults.minimize_to_tray && !defaults.close_to_tray);
+        assert_eq!(defaults.font_px(), 16.0);
+        assert_eq!(defaults.line_mul(), 1.95);
+        assert_eq!(defaults.content_max_width(), Some(720.0));
+
+        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true };
+        storage.save_settings(&changed).unwrap();
+        assert_eq!(storage.load_settings(), changed);
+
+        // Settings written by older versions only had `theme`; new fields take defaults.
+        fs::write(storage.settings_file(), br#"{"theme": 2}"#).unwrap();
+        let migrated = storage.load_settings();
+        assert_eq!(migrated.theme, 2);
+        assert_eq!(migrated.font_size, 1);
+        assert!(migrated.show_shortcuts);
+
+        // Out-of-range tiers from a hand-edited file are clamped, not trusted.
+        fs::write(storage.settings_file(), br#"{"theme": 99, "font_size": 7, "line_height": 9, "content_width": 5}"#).unwrap();
+        let clamped = storage.load_settings();
+        assert_eq!((clamped.theme, clamped.font_size, clamped.line_height, clamped.content_width), (4, 2, 2, 2));
+        assert_eq!(clamped.font_px(), FONT_SIZE_CHOICES[2]);
+        assert_eq!(clamped.content_max_width(), None);
+
         fs::write(storage.settings_file(), b"not json").unwrap();
         assert_eq!(storage.load_settings().theme, 0);
+
+        // Saving also sanitises so the file on disk never holds invalid indexes.
+        changed.font_size = 99;
+        storage.save_settings(&changed).unwrap();
+        let raw = fs::read_to_string(storage.settings_file()).unwrap();
+        assert!(raw.contains("\"font_size\": 2"));
     }
 
     #[test]
@@ -1163,6 +1361,79 @@ mod tests {
         assert_eq!(no_newline, "# 待办\n- [x] 唯一一行");
         let crlf = toggle_task_in_content("- [ ] 一\r\n- [x] 二\r\n", 0).unwrap();
         assert_eq!(crlf, "- [x] 一\r\n- [x] 二\r\n");
+    }
+
+    #[test]
+    fn trash_lists_entries_permanently_deletes_and_empties() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        let a = storage.create_note("", "旧的便签", "# 旧的便签\n\n内容一\n").unwrap();
+        let b = storage.create_note("", "新的便签", "# 新的便签\n\n内容二\n").unwrap();
+        let ta = storage.delete_note(&a.path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let tb = storage.delete_note(&b.path).unwrap();
+        assert!(ta.size > 0 && tb.size > 0);
+
+        let list = storage.list_trash();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, tb.id, "newest deletion first");
+        assert_eq!(list[0].display_name, "新的便签");
+        assert_eq!(list[0].original_rel, "新的便签.md");
+        assert!(list[0].deleted_at >= list[1].deleted_at);
+        assert_eq!(list[1].original_rel, "旧的便签.md");
+
+        // Rejects ids that try to escape the trash directory.
+        assert!(storage.delete_trash_forever("../settings.json").is_err());
+        assert!(storage.delete_trash_forever("..").is_err());
+        assert!(storage.delete_trash_forever("nope").is_err());
+
+        storage.delete_trash_forever(&tb.id).unwrap();
+        assert_eq!(storage.list_trash().len(), 1);
+        assert!(storage.restore_trash(&tb.id).is_err(), "permanently deleted entries cannot be restored");
+        assert!(vault.root.join(&b.path).exists() == false);
+
+        assert_eq!(storage.empty_trash().unwrap(), 1);
+        assert!(storage.list_trash().is_empty());
+        assert!(storage.restore_trash(&ta.id).is_err());
+        assert!(fs::read_dir(vault.root.join(".zhiqian/trash")).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn trash_purge_removes_entries_older_than_cutoff_and_keeps_recent_ones() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        let old = storage.create_note("", "很久以前", "# 很久以前\n\n旧\n").unwrap();
+        let recent = storage.create_note("", "昨天", "# 昨天\n\n新\n").unwrap();
+        let old_entry = storage.delete_note(&old.path).unwrap();
+        let recent_entry = storage.delete_note(&recent.path).unwrap();
+
+        // Backdate the first trash entry by rewriting its meta.json.
+        let meta_path = vault.root.join(".zhiqian/trash").join(&old_entry.id).join("meta.json");
+        let raw = fs::read_to_string(&meta_path).unwrap();
+        let mut meta: TrashMeta = serde_json::from_str(&raw).unwrap();
+        meta.deleted_at = clock::now_ms().saturating_sub(31 * 86_400_000);
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+        let list = storage.list_trash();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, recent_entry.id, "recent entry sorts first once the old one is backdated");
+
+        // Startup (initialize) triggers the 30-day cleanup.
+        storage.initialize().unwrap();
+        let remaining = storage.list_trash();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, recent_entry.id);
+        assert!(!vault.root.join(".zhiqian/trash").join(&old_entry.id).exists());
+        assert_eq!(storage.restore_trash(&recent_entry.id).unwrap(), "昨天.md");
+        assert!(vault.root.join("昨天.md").is_file());
+
+        // Direct cutoff control: a future cutoff purges everything.
+        let third = storage.create_note("", "今天", "# 今天\n").unwrap();
+        storage.delete_note(&third.path).unwrap();
+        assert_eq!(storage.purge_trash_before(u64::MAX), 1);
+        assert!(storage.list_trash().is_empty());
     }
 
     #[test]

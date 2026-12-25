@@ -2,7 +2,13 @@
 /rust-app/target/
 /build/
 *.pdb
+*.res
 
 # Local build workspace and assistant notes
 /.build/
 /.workbuddy/
+
+# Release artifacts (built locally by build-release.ps1 / build-installer.ps1)
+/纸签.exe
+/纸签安装包.exe
+/ZhiqianSetup.exe
