@@ -1,22 +1,28 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod clock;
+mod diff;
+mod single_instance;
+mod storage;
+
+use diff::{changed_count, diff_lines, DiffKind, DiffLine};
 use eframe::egui;
 use egui::{
     text::{LayoutJob, TextFormat},
-    Align, CentralPanel, Color32, Context, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Galley, Id, LayerId, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Shape, SidePanel, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, TextureWrapMode, Ui, Vec2, ViewportCommand, WindowLevel,
+    Align, Align2, CentralPanel, Color32, Context, CornerRadius, FontData, FontDefinitions,
+    FontFamily, FontId, Frame, Galley, Id, LayerId, Layout, Margin, Order, Pos2, Rect, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions,
+    TextureWrapMode, Ui, Vec2, ViewportCommand, WindowLevel,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use storage::{
+    count_tasks, display_title, folder_of, set_title_in_content, stem_of, toggle_task_in_content,
+    ExternalState, HistoryEntry, Note, Storage, TrashEntry, FOLDERS,
+};
 
-const FOLDERS: [&str; 4] = ["今日必做", "工作记录", "灵感速记", "资料整理"];
 // 五套主题配色，取自 EastNexus-Dev/smartisan-notes 的 CSS 变量
 // （暖白纸感 / 深夜便签 / iPhone 备忘录 / Bear 极简 / 电报）
 #[derive(Clone, Copy)]
@@ -147,287 +153,44 @@ fn rgba(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Note {
-    path: String,
-    name: String,
-    folder: String,
-    content: String,
-    color: usize,
-    updated_at: u64,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn notes_dir() -> PathBuf {
-    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
-    let docs = PathBuf::from(&home).join("Documents");
-    if docs.is_dir() {
-        docs.join("纸签笔记")
-    } else {
-        PathBuf::from(&home).join("纸签笔记")
-    }
-}
-
-fn colors_file() -> PathBuf {
-    notes_dir().join(".zhiqian_colors.json")
-}
-
-fn load_colors() -> HashMap<String, usize> {
-    fs::read_to_string(colors_file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_colors(map: &HashMap<String, usize>) {
-    if let Ok(s) = serde_json::to_string_pretty(map) {
-        let _ = fs::write(colors_file(), s);
-    }
-}
-
-fn safe_path(rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains(':') {
-        return None;
-    }
-    let normalized = rel.replace('\\', "/");
-    if normalized.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
-        return None;
-    }
-    Some(notes_dir().join(&normalized))
-}
-
-fn seed_content() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "今日必做/今日必做.md",
-            "# 今日必做\n\n- [x] 梳理今天的工作主线，先定最重要的三件事\n- [ ] 完成数据要素相关材料整理\n- [ ] 回复待办消息，把悬而未决的事项收口\n- [ ] 下班前留 15 分钟，写明天的第一步\n\n> 便签里的 `- [ ]` 就是待办，点一下行首方框即可勾选，直接写回 md 文件。\n\n---\n\n随手记一句：把最难的那件事放在精力最好的时段。\n",
-        ),
-        (
-            "工作记录/工作日志模板.md",
-            "# 工作记录\n\n## 上午\n- \n\n## 下午\n- \n\n## 待跟进\n- [ ] \n\n> 按日期复制或新建便签，文件名即日期，搜索时一眼能找到。\n",
-        ),
-        (
-            "灵感速记/关于笔记方式的一点想法.md",
-            "# 关于笔记方式的一点想法\n\n工具越轻，越容易坚持。\n\n真正好用的笔记软件不该让人先学会一套操作：打开就写，关掉就存，文件就是普通的 `.md`，哪天不用了也能直接拿走。\n\n- 想记工作内容 → 按日期开一张\n- 想记一闪而过的念头 → 一键新建，不分类也没关系\n- 想整理资料 → 标题分级、引用、待办、代码块够用了\n\n**不追求功能全，只追求打开得快、写得顺、放得久。**\n",
-        ),
-        (
-            "资料整理/Markdown 常用写法速查.md",
-            "# Markdown 常用写法速查\n\n## 标题\n`# 一级` · `## 二级` · `### 三级`\n\n## 列表与待办\n- 普通条目\n- [ ] 未完成\n- [x] 已完成\n\n## 引用与强调\n> 引用一段话，适合放摘录和结论\n\n**加粗**  *斜体*  `行内代码`\n\n---\n\n```\n代码块保持原样，适合贴配置、字段、SQL\n```\n\n所有内容都直接对应 md 原文，不绑定私有数据库。\n",
-        ),
-    ]
-}
-
-fn chrono_lite_date() -> String {
-    let secs = now_ms() / 1000;
-    let days = (secs / 86400) as i64;
-    let mut year = 1970i64;
-    let mut rem = days;
-    loop {
-        let len = if leap(year) { 366 } else { 365 };
-        if rem < len {
-            break;
-        }
-        rem -= len;
-        year += 1;
-    }
-    let mut month = 1;
-    for m in 1..=12 {
-        let len = month_days(year, m);
-        if rem < len {
-            month = m;
-            break;
-        }
-        rem -= len;
-    }
-    format!("{}-{:02}-{:02}", year, month, rem + 1)
-}
-fn leap(y: i64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}
-fn month_days(y: i64, m: i64) -> i64 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if leap(y) { 29 } else { 28 },
-        _ => 30,
-    }
-}
-
-fn init_dir() {
-    let root = notes_dir();
-    let _ = fs::create_dir_all(&root);
-    for f in FOLDERS {
-        let _ = fs::create_dir_all(root.join(f));
-    }
-    let has_md = fs::read_dir(&root)
-        .map(|rd| {
-            rd.flatten()
-                .any(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md"))
-        })
-        .unwrap_or(false);
-    if !has_md {
-        for (rel, content) in seed_content() {
-            let p = root.join(rel);
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(p, content);
-        }
-    }
-}
-
-fn read_note(rel: &str, colors: &HashMap<String, usize>) -> Option<Note> {
-    let full = safe_path(rel)?;
-    let content = fs::read_to_string(&full).ok()?;
-    let updated_at = fs::metadata(&full)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let folder = rel.split('/').next().unwrap_or("灵感速记").to_string();
-    let name = Path::new(rel)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名")
-        .to_string();
-    Some(Note {
-        path: rel.to_string(),
-        name,
-        folder,
-        content,
-        color: *colors.get(rel).unwrap_or(&0),
-        updated_at,
-    })
-}
-
-fn list_notes() -> Vec<Note> {
-    let colors = load_colors();
-    let mut out = Vec::new();
-    fn walk(dir: &Path, root: &Path, colors: &HashMap<String, usize>, out: &mut Vec<Note>) {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.starts_with('.') {
-                    continue;
-                }
-                if p.is_dir() {
-                    walk(&p, root, colors, out);
-                } else if p.extension().and_then(|s| s.to_str()) == Some("md") {
-                    if let Ok(rel) = p.strip_prefix(root) {
-                        let rel = rel.to_string_lossy().replace('\\', "/");
-                        if let Some(n) = read_note(&rel, colors) {
-                            out.push(n);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let root = notes_dir();
-    walk(&root, &root, &colors, &mut out);
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    out
-}
-
-fn clean_filename(s: &str) -> String {
-    s.chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn unique_path(folder: &str, title: &str) -> (String, PathBuf) {
-    let clean = clean_filename(title);
-    let base = if clean.is_empty() { "未命名便签".to_string() } else { clean };
-    let cand = format!("{}/{}.md", folder, base);
-    let p = notes_dir().join(&cand);
-    if !p.exists() {
-        return (cand, p);
-    }
-    for i in 2..999 {
-        let cand = format!("{}/{} {}.md", folder, base, i);
-        let p = notes_dir().join(&cand);
-        if !p.exists() {
-            return (cand, p);
-        }
-    }
-    (cand.clone(), notes_dir().join(&cand))
-}
-
-fn create_note(folder: &str, title: &str, content: &str) -> Option<Note> {
-    let folder = if FOLDERS.contains(&folder) { folder } else { "灵感速记" };
-    let _ = fs::create_dir_all(notes_dir().join(folder));
-    let (rel, full) = unique_path(folder, title);
-    fs::write(&full, content).ok()?;
-    read_note(&rel, &load_colors())
-}
-
-fn first_line_md(md: &str) -> String {
-    md.lines()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().trim_start_matches('#').trim().to_string())
-        .unwrap_or_else(|| "未命名便签".into())
-}
-
-fn excerpt_md(md: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for line in md.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with("---") || t.starts_with("```") {
-            continue;
-        }
-        let mut s = t.trim_start_matches(['>', ' ', '\t']).trim();
-        s = s.trim_start_matches(['-', '*', ' ']).trim();
-        if s.starts_with("[ ]") || s.starts_with("[x]") || s.starts_with("[X]") {
-            s = s[3..].trim();
-        }
-        let cleaned = s.replace('`', "").replace('*', "").replace('#', "");
-        let cleaned = cleaned.trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-        parts.push(cleaned.to_string());
-        if parts.len() >= 2 {
-            break;
-        }
-    }
-    let out = parts.join(" · ");
-    if out.is_empty() { "点开开始写…".into() } else { out.chars().take(34).collect() }
-}
-
-fn human_time(ts: u64) -> String {
-    let diff = now_ms().saturating_sub(ts);
-    if diff < 60_000 { "刚刚".into() }
-    else if diff < 3_600_000 { format!("{} 分钟前", diff / 60_000) }
-    else if diff < 86_400_000 { format!("{} 小时前", diff / 3_600_000) }
-    else { format!("{} 天前", diff / 86_400_000) }
-}
-
 fn setup_fonts(ctx: &Context) {
+    ctx.set_fonts(build_fonts());
+}
+
+fn build_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let load = |p: &str| fs::read(p).ok().map(FontData::from_owned);
     if let Some(d) = load("C:/Windows/Fonts/simkai.ttf") {
         fonts.font_data.insert("kai".into(), Arc::new(d));
         fonts.families.insert(FontFamily::Name("kai".into()), vec!["kai".into(), "yahei".into()]);
     }
+    let mut has_yahei = false;
     if let Some(d) = load("C:/Windows/Fonts/msyh.ttc").or_else(|| load("C:/Windows/Fonts/simhei.ttf")) {
         fonts.font_data.insert("yahei".into(), Arc::new(d));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "yahei".into());
+        has_yahei = true;
     }
+    let mono = fonts.families.get_mut(&FontFamily::Monospace).unwrap();
     if let Some(d) = load("C:/Windows/Fonts/consola.ttf") {
         fonts.font_data.insert("consola".into(), Arc::new(d));
-        fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "consola".into());
+        mono.insert(0, "consola".into());
     }
-    ctx.set_fonts(fonts);
+    // 等宽字体不含中文字形：把雅黑挂到等宽字体族的末尾兜底，避免差异预览中的中文变成方框
+    if has_yahei {
+        mono.push("yahei".into());
+    }
+    fonts
+}
+
+/// 等宽字体族必须挂上中文字体兜底，否则差异预览/行内代码里的中文会显示成方框。
+#[cfg(test)]
+#[test]
+fn monospace_family_has_cjk_fallback() {
+    let fonts = build_fonts();
+    if fonts.font_data.contains_key("yahei") {
+        let mono = fonts.families.get(&FontFamily::Monospace).expect("monospace family");
+        assert_eq!(mono.last().map(String::as_str), Some("yahei"));
+    }
 }
 
 fn make_noise_texture(ctx: &Context, name: &str, seed: u32, alpha: u8) -> TextureHandle {
@@ -448,7 +211,7 @@ fn kai(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("kai".into()))
 }
 
-fn push_inline(job: &mut LayoutJob, s: &str, mut fmt: TextFormat, base: FontId, mono: FontId, t: &Theme) {
+fn push_inline(job: &mut LayoutJob, s: &str, fmt: TextFormat, base: FontId, mono: FontId, t: &Theme) {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -702,7 +465,17 @@ fn cut(s: &str, n: usize) -> String {
     }
 }
 
+/// An external change that collides with unsaved editor content. While this is
+/// present, autosave is paused and the editor is blocked by a modal dialog.
+#[derive(Clone, Debug)]
+struct Conflict {
+    path: String,
+    /// `None` means the file disappeared from disk.
+    disk_content: Option<String>,
+}
+
 struct App {
+    storage: Storage,
     notes: Vec<Note>,
     current: String,
     content: String,
@@ -712,31 +485,89 @@ struct App {
     read_mode: bool,
     pinned: bool,
     dirty_since: Option<Instant>,
-    last_saved: Instant,
+    last_save_attempt: Instant,
+    last_poll: Instant,
+    last_error: Option<String>,
     toast: Option<(String, Instant)>,
     noise: Option<TextureHandle>,
     desk_noise: Option<TextureHandle>,
     color_idx: usize,
-    confirm_delete: bool,
+    confirm_delete_until: Option<Instant>,
+    conflict: Option<Conflict>,
+    history_open: bool,
+    history_entries: Vec<HistoryEntry>,
+    history_selected: Option<String>,
+    history_diff: Vec<DiffLine>,
+    history_error: Option<String>,
+    undo_delete: Option<(TrashEntry, Instant)>,
+}
+
+fn excerpt_md(md: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for line in md.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("---") || t.starts_with("```") {
+            continue;
+        }
+        let mut s = t.trim_start_matches(['>', ' ', '\t']).trim();
+        s = s.trim_start_matches(['-', '*', ' ']).trim();
+        if s.starts_with("[ ]") || s.starts_with("[x]") || s.starts_with("[X]") {
+            s = s[3..].trim();
+        }
+        let cleaned = s.replace('`', "").replace('*', "").replace('#', "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        parts.push(cleaned.to_string());
+        if parts.len() >= 2 {
+            break;
+        }
+    }
+    let out = parts.join(" · ");
+    if out.is_empty() {
+        "点开开始写…".into()
+    } else {
+        out.chars().take(34).collect()
+    }
 }
 
 impl App {
     fn new(ctx: &Context) -> Self {
+        Self::from_storage(ctx, Storage::for_user())
+    }
+
+    fn from_storage(ctx: &Context, storage: Storage) -> Self {
         setup_fonts(ctx);
-        init_dir();
+        let mut init_error = None;
+        if let Err(e) = storage.initialize() {
+            init_error = Some(format!("初始化失败：{}", e));
+        }
         let noise = make_noise_texture(ctx, "paper_noise", 9871, 14);
         let desk_noise = make_noise_texture(ctx, "desk_noise", 12345, 20);
-        let notes = list_notes();
-        let current = notes
+        let colors = storage.load_colors();
+        let notes = storage.list_notes(&colors);
+        let initial = notes
             .iter()
             .find(|n| n.folder == "今日必做")
             .or_else(|| notes.first())
-            .map(|n| n.path.clone())
-            .unwrap_or_default();
-        let content = notes.iter().find(|n| n.path == current).map(|n| n.content.clone()).unwrap_or_default();
-        let title_buf = first_line_md(&content);
-        let color_idx = test_theme().unwrap_or_else(|| notes.iter().find(|n| n.path == current).map(|n| n.color).unwrap_or(0));
-        let mut s = Self {
+            .cloned();
+        let mut current = String::new();
+        let mut content = String::new();
+        let mut title_buf = String::new();
+        let mut color_idx = 0usize;
+        if let Some(n) = initial {
+            current = n.path.clone();
+            content = n.content.clone();
+            title_buf = display_title(&content, &stem_of(&current));
+            color_idx = n.color.min(THEMES.len() - 1);
+        }
+        if let Some(t) = test_theme().filter(|i| *i < THEMES.len()) {
+            color_idx = t;
+        }
+        let now = Instant::now();
+        let mut app = Self {
+            storage,
             notes,
             current,
             content,
@@ -746,15 +577,27 @@ impl App {
             read_mode: false,
             pinned: false,
             dirty_since: None,
-            last_saved: Instant::now(),
+            last_save_attempt: now,
+            last_poll: now,
+            last_error: None,
             toast: None,
             noise: Some(noise),
             desk_noise: Some(desk_noise),
             color_idx,
-            confirm_delete: false,
+            confirm_delete_until: None,
+            conflict: None,
+            history_open: false,
+            history_entries: Vec::new(),
+            history_selected: None,
+            history_diff: Vec::new(),
+            history_error: None,
+            undo_delete: None,
         };
-        let _ = &mut s;
-        s
+        if let Some(err) = init_error {
+            app.last_error = Some(err.clone());
+            app.notify(err);
+        }
+        app
     }
 
     fn theme(&self) -> &'static Theme {
@@ -769,111 +612,617 @@ impl App {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    fn open(&mut self, path: &str) {
-        self.save_now();
-        if let Some(n) = self.notes.iter().find(|x| x.path == path) {
-            self.current = n.path.clone();
-            self.content = n.content.clone();
-            self.title_buf = first_line_md(&n.content);
-            self.color_idx = n.color;
-            self.read_mode = false;
-            self.dirty_since = None;
+    fn mark_dirty(&mut self) {
+        self.dirty_since = Some(Instant::now());
+        self.last_save_attempt = Instant::now();
+        self.confirm_delete_until = None;
+    }
+
+    fn close_history(&mut self) {
+        self.history_open = false;
+        self.history_entries.clear();
+        self.history_selected = None;
+        self.history_diff.clear();
+        self.history_error = None;
+    }
+
+    fn creation_folder(&self) -> String {
+        if self.tab == "all" || !FOLDERS.contains(&self.tab.as_str()) {
+            "灵感速记".into()
+        } else {
+            self.tab.clone()
         }
     }
 
-    fn save_now(&mut self) {
-        if self.dirty_since.is_none() {
+    fn open_folder(&self) {
+        let _ = Command::new("explorer").arg(self.storage.root()).spawn();
+    }
+
+    /// Load a note from the in-memory list without touching the disk.
+    fn activate_note(&mut self, n: &Note) {
+        self.current = n.path.clone();
+        self.content = n.content.clone();
+        self.title_buf = display_title(&n.content, &stem_of(&n.path));
+        self.color_idx = n.color.min(THEMES.len() - 1);
+        self.read_mode = false;
+        self.dirty_since = None;
+        self.confirm_delete_until = None;
+        self.last_save_attempt = Instant::now();
+        self.close_history();
+    }
+
+    fn open(&mut self, path: &str) {
+        if path == self.current {
             return;
         }
-        self.dirty_since = None;
-        let title = first_line_md(&self.content);
-        let old = self.current.clone();
-        let mut path = old.clone();
-        if let Some(note) = self.notes.iter_mut().find(|n| n.path == old) {
-            note.content = self.content.clone();
-            note.name = title.clone();
-            note.updated_at = now_ms();
-            if title != note.name {
-                note.name = title.clone();
+        if self.conflict.is_some() || self.dirty_since.is_some() {
+            if self.flush_current().is_err() {
+                if self.conflict.is_some() {
+                    self.notify("检测到外部修改，已留在当前便签");
+                } else {
+                    self.notify("保存失败，已留在当前便签");
+                }
+                return;
             }
         }
-        if let Some(full) = safe_path(&path) {
-            let _ = fs::write(&full, &self.content);
+        if let Some(n) = self.notes.iter().find(|n| n.path == path).cloned() {
+            self.activate_note(&n);
+            self.last_error = None;
         }
-        if let Some(note) = self.current_note() {
-            let old_stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if title != old_stem && !title.is_empty() {
-                let folder = path.split('/').next().unwrap_or("灵感速记");
-                let (new_rel, new_full) = unique_path(folder, &title);
-                if let Some(old_full) = safe_path(&path) {
-                    if fs::rename(&old_full, &new_full).is_ok() {
-                        let mut colors = load_colors();
-                        if let Some(c) = colors.remove(&path) {
-                            colors.insert(new_rel.clone(), c);
-                            save_colors(&colors);
-                        }
-                        path = new_rel;
-                    }
+    }
+
+    fn apply_saved_draft(&mut self, path: &str, draft: &str, updated_at: u64) {
+        let title = display_title(draft, &stem_of(path));
+        let sig = self.storage.file_signature(path);
+        if let Some(n) = self.notes.iter_mut().find(|n| n.path == path) {
+            n.content = draft.to_string();
+            n.name = title;
+            n.updated_at = updated_at;
+            if let Some(sig) = sig {
+                n.disk_sig = sig;
+            }
+        }
+    }
+
+    /// Copy a fresh disk version into both the note list and (if it is the
+    /// current note) the editor buffers.
+    fn apply_disk_note(&mut self, fresh: &Note) {
+        let title = display_title(&fresh.content, &stem_of(&fresh.path));
+        if let Some(n) = self.notes.iter_mut().find(|n| n.path == fresh.path) {
+            n.content = fresh.content.clone();
+            n.name = title.clone();
+            n.updated_at = fresh.updated_at;
+            n.disk_sig = fresh.disk_sig;
+            n.color = fresh.color;
+        }
+        if fresh.path == self.current {
+            self.content = fresh.content.clone();
+            self.title_buf = title;
+        }
+    }
+
+    fn begin_conflict(&mut self, disk_content: Option<String>) {
+        if self.current.is_empty() || self.current_note().is_none() {
+            return;
+        }
+        self.close_history();
+        self.conflict = Some(Conflict { path: self.current.clone(), disk_content });
+    }
+
+    /// Persist the current editor content, refusing to overwrite external
+    /// changes. On any failure the dirty flag is kept so nothing is reported as
+    /// saved when it is not.
+    fn flush_current(&mut self) -> Result<(), String> {
+        if self.current_note().is_none() {
+            return Ok(());
+        }
+        if self.conflict.is_some() {
+            return Err("存在外部修改冲突，请先处理".into());
+        }
+        if self.dirty_since.is_none() {
+            self.last_error = None;
+            return Ok(());
+        }
+        let path = self.current.clone();
+        let baseline = self.current_note().map(|n| n.content.clone()).unwrap_or_default();
+        match self.storage.check_external(&path, &baseline) {
+            ExternalState::Current => {}
+            ExternalState::Changed(disk) => {
+                self.begin_conflict(Some(disk));
+                return Err("文件被其他程序修改，请先处理冲突".into());
+            }
+            ExternalState::Missing => {
+                self.begin_conflict(None);
+                return Err("文件已被外部删除，请先处理冲突".into());
+            }
+            ExternalState::Unreadable(msg) => {
+                let text = format!("无法检查文件状态：{}", msg);
+                self.last_error = Some(text.clone());
+                self.last_save_attempt = Instant::now();
+                return Err(text);
+            }
+        }
+
+        let draft = self.content.clone();
+        match self.storage.save_note(&path, &draft) {
+            Ok(outcome) => {
+                self.apply_saved_draft(&path, &draft, outcome.updated_at);
+                self.dirty_since = None;
+                self.last_error = None;
+                self.last_save_attempt = Instant::now();
+                Ok(())
+            }
+            Err(e) => {
+                let text = format!("保存失败：{}", e);
+                self.last_error = Some(cut(&text, 70));
+                self.last_save_attempt = Instant::now();
+                Err(text)
+            }
+        }
+    }
+
+    fn save_now_explicit(&mut self) {
+        if self.conflict.is_some() {
+            self.notify("请先处理版本冲突");
+            return;
+        }
+        if self.current_note().is_none() {
+            self.notify("请先新建一张便签");
+            return;
+        }
+        let was_dirty = self.dirty_since.is_some();
+        match self.flush_current() {
+            Ok(()) => {
+                if was_dirty {
+                    self.notify("已保存到 md 文件");
+                } else {
+                    self.notify("当前没有需要保存的修改");
                 }
             }
-            if let Some(note) = self.notes.iter_mut().find(|n| n.path == old) {
-                note.path = path.clone();
-                note.name = title;
+            Err(_) => {
+                if self.conflict.is_some() {
+                    self.notify("检测到外部修改，请先处理冲突");
+                } else if let Some(err) = self.last_error.clone() {
+                    self.notify(err);
+                }
             }
-            self.current = path;
         }
-        self.last_saved = Instant::now();
+    }
+
+    fn try_close(&mut self, ctx: &Context) {
+        match self.flush_current() {
+            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(_) => {
+                if self.conflict.is_some() {
+                    self.notify("请先处理版本冲突再关闭");
+                } else if let Some(err) = self.last_error.clone() {
+                    self.notify(format!("保存失败，未关闭：{}", cut(&err, 32)));
+                } else {
+                    self.notify("保存失败，未关闭");
+                }
+            }
+        }
     }
 
     fn create(&mut self, folder: &str, title: &str, content: Option<String>) {
-        self.save_now();
+        let folder = if FOLDERS.contains(&folder) { folder } else { "灵感速记" };
+        if self.conflict.is_some() || self.dirty_since.is_some() {
+            if self.flush_current().is_err() {
+                self.notify("当前便签尚未安全保存，未新建");
+                return;
+            }
+        }
         let body = content.unwrap_or_else(|| format!("# {}\n\n", title));
-        if let Some(n) = create_note(folder, title, &body) {
-            let path = n.path.clone();
-            self.notes.insert(0, n);
-            self.open(&path);
-            self.notify("已新建便签");
+        match self.storage.create_note(folder, title, &body) {
+            Ok(n) => {
+                self.notes.insert(0, n.clone());
+                self.activate_note(&n);
+                self.last_error = None;
+                self.notify("已新建便签");
+            }
+            Err(e) => {
+                self.notify(format!("新建失败：{}", cut(&e.to_string(), 46)));
+            }
         }
     }
 
     fn delete_current(&mut self) {
+        self.confirm_delete_until = None;
+        if self.current.is_empty() || self.current_note().is_none() {
+            return;
+        }
+        if self.conflict.is_some() || self.dirty_since.is_some() {
+            if self.flush_current().is_err() {
+                self.notify("当前便签尚未安全保存，未删除");
+                return;
+            }
+        }
         let path = self.current.clone();
-        if let Some(full) = safe_path(&path) {
-            let _ = fs::remove_file(full);
+        match self.storage.delete_note(&path) {
+            Ok(entry) => {
+                self.notes.retain(|n| n.path != path);
+                self.undo_delete = Some((entry, Instant::now()));
+                self.conflict = None;
+                self.close_history();
+                if let Some(next) = self.notes.first().cloned() {
+                    self.activate_note(&next);
+                } else {
+                    self.current.clear();
+                    self.content.clear();
+                    self.title_buf.clear();
+                    self.color_idx = 0;
+                    self.dirty_since = None;
+                    self.read_mode = false;
+                }
+                self.last_error = None;
+                self.notify("已移到回收站，可撤销");
+            }
+            Err(e) => {
+                self.notify(format!("删除失败：{}", cut(&e.to_string(), 40)));
+            }
         }
-        let mut colors = load_colors();
-        colors.remove(&path);
-        save_colors(&colors);
-        self.notes.retain(|n| n.path != path);
-        self.current = self.notes.first().map(|n| n.path.clone()).unwrap_or_default();
-        self.content = self.current_note().map(|n| n.content.clone()).unwrap_or_default();
-        self.title_buf = first_line_md(&self.content);
-        self.color_idx = self.current_note().map(|n| n.color).unwrap_or(0);
-        self.dirty_since = None;
-        self.confirm_delete = false;
-        self.notify("已删除便签");
     }
 
-    fn toggle_task_line(&mut self, line_idx: usize) {
-        let mut lines: Vec<String> = self.content.lines().map(|s| s.to_string()).collect();
-        if line_idx >= lines.len() {
+    fn undo_delete_last(&mut self) {
+        let Some((entry, _at)) = self.undo_delete.take() else {
+            return;
+        };
+        match self.storage.restore_trash(&entry.id) {
+            Ok(rel) => {
+                let colors = self.storage.load_colors();
+                if let Some(n) = self.storage.read_note(&rel, &colors) {
+                    if !self.notes.iter().any(|x| x.path == n.path) {
+                        self.notes.insert(0, n.clone());
+                    }
+                    if self.current.is_empty() || self.current_note().is_none() {
+                        self.activate_note(&n);
+                    }
+                }
+                self.notify("已恢复便签");
+            }
+            Err(e) => {
+                self.notify(format!("撤销失败：{}", cut(&e.to_string(), 36)));
+            }
+        }
+    }
+
+    fn choose_color(&mut self, i: usize) {
+        if i >= THEMES.len() {
             return;
         }
-        if let Some(rest) = lines[line_idx].strip_prefix("- [ ] ") {
-            lines[line_idx] = format!("- [x] {}", rest);
-        } else if let Some(rest) = lines[line_idx].strip_prefix("- [x] ") {
-            lines[line_idx] = format!("- [ ] {}", rest);
+        self.color_idx = i;
+        if self.current.is_empty() {
+            return;
+        }
+        let path = self.current.clone();
+        if let Some(n) = self.notes.iter_mut().find(|n| n.path == path) {
+            n.color = i;
+        }
+        let mut colors = self.storage.load_colors();
+        colors.insert(path, i);
+        if let Err(e) = self.storage.save_colors(&colors) {
+            self.notify(format!("纸色保存失败：{}", cut(&e.to_string(), 32)));
+        }
+    }
+
+    // ---------- external change polling ----------
+
+    fn poll_external(&mut self) {
+        let colors = self.storage.load_colors();
+        let disk_notes = self.storage.list_notes(&colors);
+        let current = self.current.clone();
+        let mut next_notes: Vec<Note> = Vec::with_capacity(disk_notes.len().max(self.notes.len()));
+        let mut reloaded_current = false;
+        let mut new_conflict: Option<Conflict> = None;
+        let mut current_matches_baseline = false;
+
+        for d in disk_notes {
+            if d.path == current {
+                let Some(existing) = self.notes.iter().find(|n| n.path == current).cloned() else {
+                    next_notes.push(d);
+                    continue;
+                };
+                if d.content == existing.content {
+                    current_matches_baseline = true;
+                    let mut merged = existing;
+                    merged.updated_at = d.updated_at;
+                    merged.disk_sig = d.disk_sig;
+                    merged.color = d.color;
+                    next_notes.push(merged);
+                } else if self.dirty_since.is_some() {
+                    new_conflict = Some(Conflict {
+                        path: current.clone(),
+                        disk_content: Some(d.content.clone()),
+                    });
+                    let mut keep = existing;
+                    keep.disk_sig = d.disk_sig;
+                    next_notes.push(keep);
+                } else {
+                    self.content = d.content.clone();
+                    self.title_buf = display_title(&d.content, &stem_of(&d.path));
+                    self.dirty_since = None;
+                    self.confirm_delete_until = None;
+                    reloaded_current = true;
+                    next_notes.push(d);
+                }
+            } else {
+                next_notes.push(d);
+            }
+        }
+
+        if !current.is_empty() && !next_notes.iter().any(|n| n.path == current) {
+            if self.dirty_since.is_some() {
+                new_conflict = Some(Conflict { path: current.clone(), disk_content: None });
+                if let Some(existing) = self.notes.iter().find(|n| n.path == current) {
+                    next_notes.push(existing.clone());
+                }
+            } else {
+                self.notes = next_notes;
+                let next = self.notes.first().cloned();
+                if let Some(n) = next {
+                    self.activate_note(&n);
+                } else {
+                    self.current.clear();
+                    self.content.clear();
+                    self.title_buf.clear();
+                    self.color_idx = 0;
+                    self.dirty_since = None;
+                    self.read_mode = false;
+                }
+                self.close_history();
+                self.notify("当前便签已被外部删除");
+                return;
+            }
+        }
+
+        if let Some(c) = new_conflict {
+            let switching = self
+                .conflict
+                .as_ref()
+                .map(|old| old.path != c.path || old.disk_content.is_some() != c.disk_content.is_some())
+                .unwrap_or(true);
+            if switching {
+                self.close_history();
+            }
+            self.conflict = Some(c);
+        } else if current_matches_baseline && self.dirty_since.is_some() {
+            if self.conflict.as_ref().map(|c| c.path.as_str()) == Some(current.as_str()) {
+                self.conflict = None;
+                self.notify("外部文件已恢复，继续自动保存");
+            }
+        }
+        self.notes = next_notes;
+
+        if reloaded_current {
+            self.notify("已同步外部修改");
+            if self.history_open {
+                self.reload_history();
+            }
+        }
+    }
+
+    // ---------- version history ----------
+
+    fn open_history(&mut self) {
+        if self.current.is_empty() || self.current_note().is_none() {
+            self.notify("还没有便签");
+            return;
+        }
+        if self.conflict.is_some() {
+            self.notify("请先处理版本冲突");
+            return;
+        }
+        if self.dirty_since.is_some() && self.flush_current().is_err() {
+            self.notify("当前修改未能保存，暂无法打开历史");
+            return;
+        }
+        self.history_selected = None;
+        self.history_open = true;
+        self.reload_history();
+    }
+
+    fn reload_history(&mut self) {
+        match self.storage.list_history(&self.current) {
+            Ok(entries) => {
+                let keep = self
+                    .history_selected
+                    .clone()
+                    .filter(|name| entries.iter().any(|e| &e.name == name));
+                let selected = keep.or_else(|| entries.first().map(|e| e.name.clone()));
+                self.history_entries = entries;
+                self.history_error = None;
+                self.select_history(selected);
+            }
+            Err(e) => {
+                self.history_entries.clear();
+                self.history_selected = None;
+                self.history_diff.clear();
+                self.history_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn select_history(&mut self, name: Option<String>) {
+        self.history_selected = name.clone();
+        self.history_diff.clear();
+        self.history_error = None;
+        let Some(name) = name else { return };
+        match self.storage.read_history(&self.current, &name) {
+            Ok(old) => {
+                self.history_diff = diff_lines(&old, &self.content);
+            }
+            Err(e) => {
+                self.history_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn restore_selected_history(&mut self) {
+        let Some(name) = self.history_selected.clone() else {
+            return;
+        };
+        let path = self.current.clone();
+        let snapshot = match self.storage.read_history(&path, &name) {
+            Ok(s) => s,
+            Err(e) => {
+                self.history_error = Some(e.to_string());
+                return;
+            }
+        };
+        if self.dirty_since.is_some() && self.flush_current().is_err() {
+            self.notify("当前修改未能保存，未恢复历史版本");
+            return;
+        }
+        let title = display_title(&snapshot, &stem_of(&path));
+        match self.storage.save_note(&path, &snapshot) {
+            Ok(outcome) => {
+                self.content = snapshot.clone();
+                self.title_buf = title.clone();
+                self.dirty_since = None;
+                self.last_error = None;
+                self.last_save_attempt = Instant::now();
+                self.confirm_delete_until = None;
+                let sig = self.storage.file_signature(&path);
+                if let Some(n) = self.notes.iter_mut().find(|n| n.path == path) {
+                    n.content = snapshot;
+                    n.name = title;
+                    n.updated_at = outcome.updated_at;
+                    if let Some(sig) = sig {
+                        n.disk_sig = sig;
+                    }
+                }
+                self.notify("已恢复所选版本，恢复前内容已存入历史");
+                self.history_selected = None;
+                self.reload_history();
+            }
+            Err(e) => {
+                self.history_error = Some(e.to_string());
+                self.notify(format!("恢复历史版本失败：{}", cut(&e.to_string(), 32)));
+            }
+        }
+    }
+
+    // ---------- conflict resolution ----------
+
+    fn resolve_conflict_keep_draft(&mut self) {
+        let Some(conflict) = self.conflict.clone() else {
+            return;
+        };
+        let path = conflict.path.clone();
+        if path != self.current {
+            self.conflict = None;
+            return;
+        }
+        let draft = self.content.clone();
+        match self.storage.save_note(&path, &draft) {
+            Ok(outcome) => {
+                self.apply_saved_draft(&path, &draft, outcome.updated_at);
+                self.dirty_since = None;
+                self.conflict = None;
+                self.last_error = None;
+                self.last_save_attempt = Instant::now();
+                if conflict.disk_content.is_some() {
+                    self.notify("已用草稿覆盖，磁盘旧版已存入历史");
+                } else {
+                    self.notify("已用草稿恢复原文件");
+                }
+            }
+            Err(e) => {
+                let msg = format!("保存失败：{}", cut(&e.to_string(), 58));
+                self.last_error = Some(msg.clone());
+                self.notify(msg);
+            }
+        }
+    }
+
+    fn resolve_conflict_use_disk(&mut self) {
+        let Some(conflict) = self.conflict.clone() else {
+            return;
+        };
+        let path = conflict.path.clone();
+        if path != self.current {
+            self.conflict = None;
+            return;
+        }
+        if conflict.disk_content.is_some() {
+            let colors = self.storage.load_colors();
+            if let Some(fresh) = self.storage.read_note(&path, &colors) {
+                self.apply_disk_note(&fresh);
+                self.dirty_since = None;
+                self.conflict = None;
+                self.last_error = None;
+                self.confirm_delete_until = None;
+                self.notify("已采用磁盘版本");
+            } else if !self.storage.safe_path(&path).map(|p| p.exists()).unwrap_or(false) {
+                self.conflict = Some(Conflict { path, disk_content: None });
+                self.notify("磁盘文件已被删除，请选择另存副本或恢复原文件");
+            } else {
+                self.notify("读取磁盘版本失败，请重试");
+            }
         } else {
-            return;
+            self.notes.retain(|n| n.path != path);
+            self.conflict = None;
+            self.dirty_since = None;
+            self.last_error = None;
+            self.confirm_delete_until = None;
+            if let Some(next) = self.notes.first().cloned() {
+                self.activate_note(&next);
+            } else {
+                self.current.clear();
+                self.content.clear();
+                self.title_buf.clear();
+                self.color_idx = 0;
+                self.read_mode = false;
+            }
+            self.notify("已放弃草稿");
         }
-        self.content = lines.join("\n");
-        if !self.content.ends_with('\n') {
-            self.content.push('\n');
-        }
-        self.title_buf = first_line_md(&self.content);
-        self.dirty_since = Some(Instant::now());
     }
 
+    fn resolve_conflict_save_copy(&mut self) {
+        let Some(conflict) = self.conflict.clone() else {
+            return;
+        };
+        let path = conflict.path.clone();
+        let draft = self.content.clone();
+        let folder = folder_of(&path);
+        let base_title = display_title(&draft, &stem_of(&path));
+        let copy_title = format!("{} 冲突副本 {}", base_title, clock::stamp_now());
+        match self.storage.create_note(&folder, &copy_title, &draft) {
+            Ok(copy_note) => {
+                self.notes.insert(0, copy_note.clone());
+                self.dirty_since = None;
+                self.conflict = None;
+                self.last_error = None;
+                self.confirm_delete_until = None;
+                self.last_save_attempt = Instant::now();
+                if conflict.disk_content.is_some() {
+                    let colors = self.storage.load_colors();
+                    if let Some(fresh) = self.storage.read_note(&path, &colors) {
+                        self.apply_disk_note(&fresh);
+                        self.notify(format!(
+                            "已另存冲突副本「{}」，当前载入磁盘版本",
+                            cut(&copy_title, 22)
+                        ));
+                    } else {
+                        self.activate_note(&copy_note);
+                        self.notify(format!("已另存冲突副本「{}」", cut(&copy_title, 22)));
+                    }
+                } else {
+                    self.notes.retain(|n| n.path != path);
+                    self.activate_note(&copy_note);
+                    self.notify(format!("已另存冲突副本「{}」", cut(&copy_title, 22)));
+                }
+            }
+            Err(e) => {
+                let msg = format!("另存副本失败：{}", cut(&e.to_string(), 54));
+                self.last_error = Some(msg.clone());
+                self.notify(msg);
+            }
+        }
+    }
+}
+
+impl App {
     fn render_sidebar(&mut self, ctx: &Context, ui: &mut Ui) {
         let width = ui.available_width();
         let t = self.theme();
@@ -884,25 +1233,36 @@ impl App {
         );
 
         // 顶部品牌与窗口按钮（可拖动）
-        let top = ui.available_rect_before_wrap().intersect(Rect::from_min_max(
-            pos2(0.0, 0.0),
-            pos2(width, 38.0),
-        ));
+        let top = ui.available_rect_before_wrap().intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(width, 38.0)));
         if ui.interact(top, Id::new("drag_bar"), Sense::click_and_drag()).dragged() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        let mut close_clicked = false;
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.label(RichText::new("纸签").font(kai(21.0)).color(t.on_bg));
             ui.label(RichText::new("·").color(t.accent).size(15.0));
-            ui.label(RichText::new(chrono_lite_date()).size(10.5).color(t.date_text));
+            ui.label(RichText::new(clock::local_date_string()).size(10.5).color(t.date_text));
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_sized([24.0, 24.0], egui::Button::new(RichText::new("×").size(16.0).color(t.on_surface_variant)).frame(false)).on_hover_text("关闭").clicked() {
-                    self.save_now();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                if ui
+                    .add_sized(
+                        [24.0, 24.0],
+                        egui::Button::new(RichText::new("×").size(16.0).color(t.on_surface_variant)).frame(false),
+                    )
+                    .on_hover_text("关闭")
+                    .clicked()
+                {
+                    close_clicked = true;
                 }
                 let pin_col = if self.pinned { t.accent } else { t.on_surface_variant };
-                if ui.add_sized([24.0, 24.0], egui::Button::new(RichText::new("↑").size(14.0).color(pin_col)).frame(false)).on_hover_text(if self.pinned { "取消置顶" } else { "窗口置顶" }).clicked() {
+                if ui
+                    .add_sized(
+                        [24.0, 24.0],
+                        egui::Button::new(RichText::new("↑").size(14.0).color(pin_col)).frame(false),
+                    )
+                    .on_hover_text(if self.pinned { "取消置顶" } else { "窗口置顶" })
+                    .clicked()
+                {
                     self.pinned = !self.pinned;
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.pinned {
                         WindowLevel::AlwaysOnTop
@@ -910,11 +1270,21 @@ impl App {
                         WindowLevel::Normal
                     }));
                 }
-                if ui.add_sized([24.0, 24.0], egui::Button::new(RichText::new("—").size(13.0).color(t.on_surface_variant)).frame(false)).on_hover_text("最小化").clicked() {
+                if ui
+                    .add_sized(
+                        [24.0, 24.0],
+                        egui::Button::new(RichText::new("—").size(13.0).color(t.on_surface_variant)).frame(false),
+                    )
+                    .on_hover_text("最小化")
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
             });
         });
+        if close_clicked {
+            self.try_close(ctx);
+        }
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(20.0);
@@ -922,21 +1292,27 @@ impl App {
         });
         ui.add_space(12.0);
 
-        // 快捷入口（两行两列）
+        // 四个分类快捷入口：统一作为筛选切换
         let items = [("今日必做", "今日必做"), ("灵感速记", "灵感速记"), ("工作记录", "工作记录"), ("资料整理", "资料整理")];
         let mut quick_click: Option<&'static str> = None;
         for row in 0..2 {
-            if row > 0 { ui.add_space(6.0); }
+            if row > 0 {
+                ui.add_space(6.0);
+            }
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 let avail = ui.available_width() - 18.0;
                 let bw = (avail - 8.0) / 2.0;
                 for &(name, folder) in &items[row * 2..row * 2 + 2] {
                     let active = self.tab == folder;
-                    let btn = egui::Button::new(RichText::new(name).size(11.5).color(if active { t.accent } else { t.on_surface_variant }))
-                        .fill(if active { rgba(t.primary, 30) } else { rgba(t.surface, 210) })
-                        .stroke(Stroke::new(1.0, t.outline))
-                        .rounding(CornerRadius::same(5));
+                    let btn = egui::Button::new(
+                        RichText::new(name)
+                            .size(11.5)
+                            .color(if active { t.accent } else { t.on_surface_variant }),
+                    )
+                    .fill(if active { rgba(t.primary, 30) } else { rgba(t.surface, 210) })
+                    .stroke(Stroke::new(1.0, t.outline))
+                    .corner_radius(CornerRadius::same(5));
                     if ui.add_sized([bw, 32.0], btn).clicked() {
                         quick_click = Some(folder);
                     }
@@ -946,13 +1322,6 @@ impl App {
         }
         if let Some(folder) = quick_click {
             self.tab = folder.to_string();
-            if folder == "今日必做" {
-                if let Some(n) = self.notes.iter().find(|n| n.folder == folder).cloned() {
-                    self.open(&n.path);
-                }
-            } else if folder == "灵感速记" {
-                self.create("灵感速记", "灵感速记", None);
-            }
         }
         ui.add_space(12.0);
 
@@ -960,26 +1329,39 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(18.0);
             let w = (ui.available_width() - 18.0).max(120.0);
-            ui.add_sized([w, 32.0], TextEdit::singleline(&mut self.search)
-                .id_source("search_box")
-                .hint_text("搜索便签内容…")
-                .font(FontId::proportional(11.5))
-                .frame(true)
-                .margin(Margin::symmetric(9, 6))
-                .desired_width((w - 34.0).max(80.0))
-                .background_color(rgba(t.search_bg, 235))
-                .text_color(t.on_bg));
+            ui.add_sized(
+                [w, 32.0],
+                TextEdit::singleline(&mut self.search)
+                    .id_source("search_box")
+                    .hint_text("搜索便签内容…")
+                    .font(FontId::proportional(11.5))
+                    .frame(true)
+                    .margin(Margin::symmetric(9, 6))
+                    .desired_width((w - 34.0).max(80.0))
+                    .background_color(rgba(t.search_bg, 235))
+                    .text_color(t.on_bg),
+            );
         });
         ui.add_space(10.0);
 
         // 分类标签
         ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            for (key, label) in [("all", "全部"), ("工作记录", "工作"), ("灵感速记", "灵感"), ("资料整理", "资料")] {
+            ui.add_space(14.0);
+            for (key, label) in [
+                ("all", "全部"),
+                ("今日必做", "今日"),
+                ("工作记录", "工作"),
+                ("灵感速记", "灵感"),
+                ("资料整理", "资料"),
+            ] {
                 let on = self.tab == key;
-                let b = egui::Button::new(RichText::new(label).size(10.5).color(if on { t.accent } else { t.date_text }))
-                    .frame(false)
-                    .fill(if on { rgba(t.primary, 36) } else { Color32::TRANSPARENT });
+                let b = egui::Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .color(if on { t.accent } else { t.date_text }),
+                )
+                .frame(false)
+                .fill(if on { rgba(t.primary, 36) } else { Color32::TRANSPARENT });
                 if ui.add(b).clicked() {
                     self.tab = key.into();
                 }
@@ -987,19 +1369,42 @@ impl App {
         });
         ui.separator();
 
-        // 便签栈
+        // 便签栈：当前便签使用编辑器里的最新草稿，搜索也覆盖未保存内容
         let kw = self.search.trim().to_lowercase();
-        let list: Vec<Note> = self.notes.iter()
-            .filter(|n| (self.tab == "all" || n.folder == self.tab)
-                && (kw.is_empty() || (n.content.to_lowercase().contains(&kw) || n.name.to_lowercase().contains(&kw))))
-            .cloned()
+        let current = self.current.clone();
+        let current_content = self.content.clone();
+        let tab = self.tab.clone();
+        let mut list: Vec<Note> = self
+            .notes
+            .iter()
+            .filter_map(|n| {
+                let mut effective = n.clone();
+                if n.path == current {
+                    effective.content = current_content.clone();
+                    effective.name = display_title(&effective.content, &stem_of(&n.path));
+                }
+                let folder_ok = tab == "all" || effective.folder == tab;
+                let kw_ok = kw.is_empty()
+                    || effective.content.to_lowercase().contains(&kw)
+                    || effective.name.to_lowercase().contains(&kw);
+                (folder_ok && kw_ok).then_some(effective)
+            })
             .collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path)));
+
         let noise = self.noise.clone();
         let current = self.current.clone();
         let mut picked: Option<String> = None;
         ScrollArea::vertical().max_height((ui.available_height() - 38.0).max(120.0)).show(ui, |ui| {
             ui.add_space(10.0);
-            for (i, n) in list.iter().enumerate() {
+            if list.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("没有匹配的便签").size(11.0).color(t.date_text));
+                });
+                return;
+            }
+            for n in list.iter() {
                 let avail = ui.available_width();
                 let card_h = 98.0;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail - 32.0, card_h), Sense::click());
@@ -1013,7 +1418,12 @@ impl App {
                     ui.painter().rect_stroke(card_rect, CornerRadius::same(3), Stroke::new(1.4, t.accent), StrokeKind::Inside);
                 }
                 if resp.hovered() && n.path != current {
-                    ui.painter().rect_stroke(card_rect, CornerRadius::same(3), Stroke::new(1.0, rgba(nt.on_surface_variant, 110)), StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0, rgba(nt.on_surface_variant, 110)),
+                        StrokeKind::Inside,
+                    );
                 }
                 if resp.clicked() {
                     picked = Some(n.path.clone());
@@ -1022,23 +1432,21 @@ impl App {
                     pos2(card_rect.left() + 12.0, card_rect.top() + 17.0),
                     pos2(card_rect.right() - 12.0, card_rect.bottom() - 10.0),
                 );
-                let mut child = ui.child_ui(inner, Layout::top_down(Align::LEFT), None);
-                child.label(RichText::new(cut(&first_line_md(&n.content), 18)).font(kai(14.0)).color(nt.on_bg));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)));
+                child.label(RichText::new(cut(&n.name, 18)).font(kai(14.0)).color(nt.on_bg));
                 child.add_space(2.0);
                 child.label(RichText::new(cut(&excerpt_md(&n.content), 21)).size(10.0).color(nt.on_surface_variant));
                 child.add_space(4.0);
                 child.horizontal(|c| {
                     c.label(RichText::new(&n.folder).size(9.5).color(nt.date_text));
-                    let done = n.content.matches("- [x]").count();
-                    let total = done + n.content.matches("- [ ]").count();
+                    let (done, total) = count_tasks(&n.content);
                     if total > 0 {
                         c.label(RichText::new(format!("√ {}/{}", done, total)).size(9.5).color(nt.accent));
                     }
                     c.with_layout(Layout::right_to_left(Align::Center), |c| {
-                        c.label(RichText::new(human_time(n.updated_at)).size(9.5).color(nt.date_text));
+                        c.label(RichText::new(clock::human_time(n.updated_at)).size(9.5).color(nt.date_text));
                     });
                 });
-                let _ = i;
                 ui.add_space(10.0);
             }
         });
@@ -1050,8 +1458,12 @@ impl App {
             ui.add_space(18.0);
             ui.label(RichText::new(format!("{} 张便签", self.notes.len())).size(10.0).color(t.date_text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_sized([52.0, 22.0], egui::Button::new("目录").frame(false)).on_hover_text("打开笔记文件夹").clicked() {
-                    let _ = Command::new("explorer").arg(notes_dir()).spawn();
+                if ui
+                    .add_sized([52.0, 22.0], egui::Button::new("目录").frame(false))
+                    .on_hover_text("打开笔记文件夹")
+                    .clicked()
+                {
+                    self.open_folder();
                 }
             });
         });
@@ -1086,12 +1498,68 @@ impl App {
             pos2(paper.left() + 44.0, paper.top() + 24.0),
             pos2(paper.right() - 44.0, paper.bottom() - 38.0),
         );
-        let crumb = match self.current_note() {
-            Some(n) if n.name == n.folder => format!("纸签  /  {}", n.folder),
-            Some(n) => format!("纸签  /  {}  /  {}", n.folder, n.name),
-            None => "纸签".to_string(),
+
+        // 空状态：没有任何便签时不允许在“隐形编辑器”里输入后被丢弃
+        if self.current_note().is_none() {
+            let mut create_idea = false;
+            let mut create_today = false;
+            {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect).layout(Layout::top_down(Align::LEFT)));
+                child.vertical_centered(|ui| {
+                    ui.add_space((content_rect.height() * 0.20).max(40.0));
+                    ui.label(RichText::new("还没有便签").font(kai(25.0)).color(t.on_bg));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("新建一张，写下的每个字都会直接存成 .md 文件")
+                            .size(11.5)
+                            .color(t.on_surface_variant),
+                    );
+                    ui.add_space(20.0);
+                    let b1 = egui::Button::new(RichText::new("新建灵感速记").size(12.0).color(t.on_primary))
+                        .fill(t.primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized([152.0, 34.0], b1).clicked() {
+                        create_idea = true;
+                    }
+                    ui.add_space(8.0);
+                    let b2 = egui::Button::new(RichText::new("新建今日必做").size(12.0).color(t.on_surface))
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0, t.outline))
+                        .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized([152.0, 34.0], b2).clicked() {
+                        create_today = true;
+                    }
+                });
+            }
+            if create_idea {
+                self.create("灵感速记", "未命名便签", None);
+            } else if create_today {
+                self.create("今日必做", "未命名便签", None);
+            }
+            return;
+        }
+
+        let note = self.current_note().cloned().unwrap_or_else(|| unreachable!());
+        let stem = stem_of(&note.path);
+        let folder = note.folder.clone();
+        let title_now = display_title(&self.content, &stem);
+        let crumb = if title_now == folder {
+            format!("纸签  /  {}", folder)
+        } else {
+            format!("纸签  /  {}  /  {}", folder, title_now)
         };
-        let mut child = ui.child_ui(content_rect, Layout::top_down(Align::LEFT), None);
+        let confirm_active = self
+            .confirm_delete_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        let mut action_toggle = false;
+        let mut action_folder = false;
+        let mut action_history = false;
+        let mut action_delete = false;
+        let mut picked_color: Option<usize> = None;
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect).layout(Layout::top_down(Align::LEFT)));
         child.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new(crumb).size(9.5).color(t.date_text));
@@ -1100,42 +1568,83 @@ impl App {
                     .font(kai(27.0))
                     .text_color(t.on_bg)
                     .frame(false)
-                    .desired_width(paper.width() - 210.0)
+                    .desired_width((content_rect.width() - 252.0).max(110.0))
                     .margin(Margin::ZERO);
                 if ui.add(tb).changed() {
-                    let mut lines: Vec<&str> = self.content.lines().collect();
-                    if lines.is_empty() {
-                        lines.push("");
-                    }
-                    if lines[0].starts_with('#') {
-                        lines[0] = "";
-                    }
-                    let new_content = format!("# {}\n{}", self.title_buf, lines.join("\n"));
-                    self.content = new_content;
-                    self.dirty_since = Some(Instant::now());
+                    self.content = set_title_in_content(&self.content, &self.title_buf);
+                    self.mark_dirty();
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                ui.add_space(14.0);
-                let del = if self.confirm_delete { "确认删除" } else { "删除" };
-                if ui.add_sized([48.0, 26.0], egui::Button::new(RichText::new(del).size(10.5).color(if self.confirm_delete { t.accent } else { t.on_surface_variant })).frame(false))
-                    .on_hover_text("删除便签").clicked() {
-                    if self.confirm_delete {
-                        self.delete_current();
-                    } else {
-                        self.confirm_delete = true;
-                    }
+                ui.add_space(8.0);
+                let del = if confirm_active { "确认删除" } else { "删除" };
+                if ui
+                    .add_sized(
+                        [50.0, 26.0],
+                        egui::Button::new(
+                            RichText::new(del)
+                                .size(10.5)
+                                .color(if confirm_active { t.accent } else { t.on_surface_variant }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("移到回收站（8 秒内可撤销）")
+                    .clicked()
+                {
+                    action_delete = true;
                 }
-                if ui.add_sized([36.0, 26.0], egui::Button::new(RichText::new("目录").size(10.5).color(t.on_surface_variant)).frame(false)).on_hover_text("打开笔记目录").clicked() {
-                    let _ = Command::new("explorer").arg(notes_dir()).spawn();
+                if ui
+                    .add_sized([34.0, 26.0], egui::Button::new(RichText::new("历史").size(10.5).color(t.on_surface_variant)).frame(false))
+                    .on_hover_text("查看并恢复历史版本")
+                    .clicked()
+                {
+                    action_history = true;
+                }
+                if ui
+                    .add_sized([34.0, 26.0], egui::Button::new(RichText::new("目录").size(10.5).color(t.on_surface_variant)).frame(false))
+                    .on_hover_text("打开笔记目录")
+                    .clicked()
+                {
+                    action_folder = true;
                 }
                 let mode_txt = if self.read_mode { "编辑" } else { "阅读" };
-                if ui.add_sized([36.0, 26.0], egui::Button::new(RichText::new(mode_txt).size(10.5).color(if self.read_mode { t.accent } else { t.on_surface_variant })).frame(false))
-                    .on_hover_text(if self.read_mode { "回到编辑 (Ctrl+E)" } else { "阅读视图 (Ctrl+E)" }).clicked() {
-                    self.read_mode = !self.read_mode;
+                if ui
+                    .add_sized(
+                        [34.0, 26.0],
+                        egui::Button::new(
+                            RichText::new(mode_txt)
+                                .size(10.5)
+                                .color(if self.read_mode { t.accent } else { t.on_surface_variant }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text(if self.read_mode { "回到编辑 (Ctrl+E)" } else { "阅读视图 (Ctrl+E)" })
+                    .clicked()
+                {
+                    action_toggle = true;
                 }
             });
         });
+
+        if action_toggle {
+            self.read_mode = !self.read_mode;
+        }
+        if action_folder {
+            self.open_folder();
+        }
+        if action_history {
+            self.open_history();
+        }
+        if action_delete {
+            let now = Instant::now();
+            if confirm_active {
+                self.delete_current();
+                return;
+            } else {
+                self.confirm_delete_until = Some(now + Duration::from_secs(4));
+            }
+        }
+
         child.add_space(6.0);
         child.horizontal(|ui| {
             for (i, th) in THEMES.iter().enumerate() {
@@ -1149,20 +1658,16 @@ impl App {
                     ui.painter().circle_stroke(dot.center(), sz / 2.0 + 2.5, Stroke::new(1.2, t.accent));
                 }
                 if resp.on_hover_text(th.name).clicked() {
-                    self.color_idx = i;
-                    let path = self.current.clone();
-                    let mut colors = load_colors();
-                    colors.insert(path.clone(), i);
-                    save_colors(&colors);
-                    if let Some(n) = self.notes.iter_mut().find(|n| n.path == path) {
-                        n.color = i;
-                    }
+                    picked_color = Some(i);
                 }
                 ui.add_space(2.0);
             }
             ui.add_space(6.0);
             ui.label(RichText::new(t.name).size(9.5).color(t.date_text));
         });
+        if let Some(i) = picked_color {
+            self.choose_color(i);
+        }
         child.add_space(8.0);
         child.painter().line_segment(
             [pos2(child.min_rect().left(), child.min_rect().bottom()), pos2(content_rect.right(), child.min_rect().bottom())],
@@ -1174,7 +1679,7 @@ impl App {
             pos2(content_rect.left(), child.min_rect().bottom() + 6.0),
             pos2(content_rect.right(), content_rect.bottom()),
         );
-        let mut body = ui.child_ui(body_rect, Layout::top_down(Align::LEFT), None);
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::LEFT)));
         let mut ly = body_rect.top() + 30.0;
         while ly < body_rect.bottom() - 4.0 {
             body.painter().line_segment(
@@ -1188,7 +1693,7 @@ impl App {
         let mut clicked_row: Option<usize> = None;
         let mut changed = false;
 
-        ScrollArea::vertical().show(&mut body, |ui| {
+        ScrollArea::vertical().id_salt("editor_body").show(&mut body, |ui| {
             let (origin, g) = if read_mode {
                 let origin = ui.cursor().min;
                 let g = md_galley(ctx, &content, body_rect.width(), 15.0, true, t);
@@ -1227,7 +1732,7 @@ impl App {
                 if read_mode {
                     continue;
                 }
-                let is_task = line.starts_with("- [ ] ") || line.starts_with("- [x] ");
+                let is_task = line.starts_with("- [ ] ") || line.starts_with("- [x] ") || line.starts_with("- [X] ");
                 if !is_task {
                     continue;
                 }
@@ -1235,14 +1740,11 @@ impl App {
                     pos2(origin.x + r.min.x + 14.0, origin.y + r.min.y + (r.height() - 15.0) / 2.0),
                     Vec2::new(15.0, 15.0),
                 );
-                let checked = line.starts_with("- [x] ");
+                let checked = line.starts_with("- [x] ") || line.starts_with("- [X] ");
                 let painter = ui.painter();
+                // 待办方框左侧的 "- [ ]" 是隐藏文本，绘制位置按 Galley 行起点偏移
                 let unchecked_fill = if t.is_dark { rgba(Color32::from_rgb(255, 255, 255), 18) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 150) };
-                painter.rect_filled(
-                    box_rect,
-                    CornerRadius::same(3),
-                    if checked { t.primary } else { unchecked_fill },
-                );
+                painter.rect_filled(box_rect, CornerRadius::same(3), if checked { t.primary } else { unchecked_fill });
                 painter.rect_stroke(box_rect, CornerRadius::same(3), Stroke::new(1.3, t.primary), StrokeKind::Inside);
                 if checked {
                     painter.text(box_rect.center(), egui::Align2::CENTER_CENTER, "√", FontId::proportional(11.0), t.on_primary);
@@ -1254,11 +1756,15 @@ impl App {
         });
         if changed {
             self.content = content;
-            self.title_buf = first_line_md(&self.content);
-            self.dirty_since = Some(Instant::now());
+            self.title_buf = display_title(&self.content, &stem);
+            self.mark_dirty();
         }
         if let Some(row) = clicked_row {
-            self.toggle_task_line(row);
+            if let Some(new_content) = toggle_task_in_content(&self.content, row) {
+                self.content = new_content;
+                self.title_buf = display_title(&self.content, &stem);
+                self.mark_dirty();
+            }
         }
 
         // 底栏
@@ -1266,11 +1772,20 @@ impl App {
         let paint = ui.painter();
         paint.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0, t.outline));
         let saving = self.dirty_since.is_some();
-        paint.circle_filled(pos2(foot.left() + 4.0, foot.center().y), 3.0, if saving { t.primary } else { t.secondary });
+        let (dot_color, status_text) = if self.conflict.is_some() {
+            (t.accent, "存在版本冲突，已暂停自动保存".to_string())
+        } else if let Some(err) = &self.last_error {
+            (t.accent, cut(err, 46))
+        } else if saving {
+            (t.primary, "保存中…".to_string())
+        } else {
+            (t.secondary, "已保存 · 直接编辑 .md 文件".to_string())
+        };
+        paint.circle_filled(pos2(foot.left() + 4.0, foot.center().y), 3.0, dot_color);
         paint.text(
             pos2(foot.left() + 14.0, foot.center().y),
             egui::Align2::LEFT_CENTER,
-            if saving { "保存中…" } else { "已保存 · 直接编辑 .md 文件" },
+            status_text,
             FontId::proportional(10.0),
             t.date_text,
         );
@@ -1282,10 +1797,350 @@ impl App {
             t.date_text,
         );
     }
+
+    // ---------- modal dialogs ----------
+
+    fn render_conflict(&mut self, ctx: &Context) {
+        let Some(conflict) = self.conflict.clone() else { return };
+        let t = self.theme();
+        modal_backdrop(ctx, t);
+        let draft = self.content.clone();
+        let screen = ctx.screen_rect();
+        let width = 580.0_f32.min((screen.width() - 48.0).max(360.0));
+        let has_disk = conflict.disk_content.is_some();
+        let mut action: Option<u8> = None;
+
+        egui::Window::new("发现外部修改")
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(width)
+            .show(ctx, |ui| {
+                ui.set_max_width(width - 16.0);
+                if has_disk {
+                    ui.label(RichText::new("在你编辑期间，这个 .md 文件被其他程序修改了。为避免覆盖，自动保存已暂停。").size(12.0).color(t.on_bg));
+                } else {
+                    ui.label(RichText::new("这个 .md 文件已不在磁盘上（可能被其他程序删除或改名）。草稿还在编辑区里。").size(12.0).color(t.on_bg));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("当前草稿 {} 字", draft.chars().count())).size(10.5).color(t.date_text));
+                    if let Some(disk) = &conflict.disk_content {
+                        ui.label(RichText::new(format!("· 磁盘版本 {} 字", disk.chars().count())).size(10.5).color(t.date_text));
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(disk) = &conflict.disk_content {
+                    let diff = diff_lines(disk, &draft);
+                    let changes = changed_count(&diff);
+                    ui.label(RichText::new(format!("差异：- 磁盘版本独有，+ 当前草稿新增或修改（共 {} 处）", changes)).size(10.0).color(t.date_text));
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(t.surface_variant)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical().id_salt("conflict_diff").max_height(150.0).show(ui, |ui| {
+                                for line in diff.iter().take(400) {
+                                    let (prefix, color) = match line.kind {
+                                        DiffKind::Same => ("  ", t.date_text),
+                                        DiffKind::Added => ("+ ", t.secondary),
+                                        DiffKind::Removed => ("- ", t.accent),
+                                    };
+                                    ui.label(RichText::new(format!("{}{}", prefix, line.text)).monospace().size(11.0).color(color));
+                                }
+                                if diff.len() > 400 {
+                                    ui.label(RichText::new("… 差异较长，仅显示前 400 行").size(10.0).color(t.date_text));
+                                }
+                            });
+                        });
+                } else {
+                    ui.label(RichText::new("选择“用草稿恢复原文件”会把当前草稿重新写回原路径；选择“另存草稿为副本”会在同一分类下新建一张便签。").size(11.0).color(t.on_surface_variant));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("另存草稿为副本").on_hover_text("推荐：草稿保存成新便签，不覆盖任何已有内容").clicked() {
+                        action = Some(1);
+                    }
+                    if has_disk {
+                        if ui.button("采用磁盘版本").on_hover_text("放弃当前草稿，载入磁盘上的内容").clicked() {
+                            action = Some(3);
+                        }
+                        if ui.button("用我的草稿覆盖").on_hover_text("覆盖前会先把磁盘版本自动存入历史").clicked() {
+                            action = Some(2);
+                        }
+                    } else {
+                        if ui.button("用草稿恢复原文件").clicked() {
+                            action = Some(2);
+                        }
+                        if ui.button("放弃草稿并关闭").clicked() {
+                            action = Some(3);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("拿不准时先“另存草稿为副本”：两个版本都会保留。").size(10.0).color(t.date_text));
+            });
+
+        match action {
+            Some(1) => self.resolve_conflict_save_copy(),
+            Some(2) => self.resolve_conflict_keep_draft(),
+            Some(3) => self.resolve_conflict_use_disk(),
+            _ => {}
+        }
+    }
+
+    fn render_history(&mut self, ctx: &Context) {
+        if !self.history_open {
+            return;
+        }
+        let t = self.theme();
+        modal_backdrop(ctx, t);
+        let entries = self.history_entries.clone();
+        let selected = self.history_selected.clone();
+        let diff = self.history_diff.clone();
+        let history_error = self.history_error.clone();
+        let changes = changed_count(&diff);
+        let title = format!("历史版本 · {}", display_title(&self.content, &stem_of(&self.current)));
+        let screen = ctx.screen_rect();
+        let win_w = 800.0_f32.min((screen.width() - 60.0).max(520.0));
+        let win_h = 560.0_f32.min((screen.height() - 60.0).max(360.0));
+        let mut clicked_snapshot: Option<String> = None;
+        let mut restore_clicked = false;
+        let mut close_clicked = false;
+
+        egui::Window::new(title)
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([win_w, win_h])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("每次保存前自动留存旧版本（最多 20 份）。右侧是所选快照 → 当前内容的行级差异：- 快照独有，+ 当前新增或修改。").size(10.5).color(t.on_surface_variant));
+                ui.add_space(6.0);
+                if let Some(err) = &history_error {
+                    ui.label(RichText::new(format!("历史读取异常：{}", cut(err, 64))).size(10.5).color(t.accent));
+                    ui.add_space(4.0);
+                }
+                if entries.is_empty() {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("还没有历史版本").font(kai(20.0)).color(t.on_bg));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("下次修改这张便签并保存时，当前内容会先进入历史。").size(11.0).color(t.date_text));
+                    });
+                    ui.add_space(20.0);
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                    return;
+                }
+
+                let body_h = (win_h - 150.0).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(170.0);
+                        ui.label(RichText::new("历史快照").size(10.5).color(t.date_text));
+                        ui.add_space(3.0);
+                        ScrollArea::vertical().id_salt("history_list").max_height(body_h).show(ui, |ui| {
+                            for entry in &entries {
+                                let is_sel = selected.as_deref() == Some(entry.name.as_str());
+                                let label = format!("{}\n{} 字节", entry.label, entry.size);
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(10.5)
+                                        .color(if is_sel { t.accent } else { t.on_surface_variant }),
+                                )
+                                .fill(if is_sel { rgba(t.primary, 34) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::new(1.0, if is_sel { t.accent } else { t.outline }))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(154.0, 40.0));
+                                if ui.add(btn).clicked() {
+                                    clicked_snapshot = Some(entry.name.clone());
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "对比：所选快照 → 当前内容（{} 处差异）",
+                                changes
+                            ))
+                            .size(10.5)
+                            .color(t.date_text),
+                        );
+                        ui.add_space(3.0);
+                        Frame::new()
+                            .fill(t.surface_variant)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical().id_salt("history_diff").max_height(body_h - 12.0).auto_shrink([false, false]).show(ui, |ui| {
+                                    for line in diff.iter().take(1200) {
+                                        let (prefix, color) = match line.kind {
+                                            DiffKind::Same => ("  ", t.date_text),
+                                            DiffKind::Added => ("+ ", t.secondary),
+                                            DiffKind::Removed => ("- ", t.accent),
+                                        };
+                                        ui.label(RichText::new(format!("{}{}", prefix, line.text)).monospace().size(11.0).color(color));
+                                    }
+                                    if diff.len() > 1200 {
+                                        ui.label(RichText::new("… 差异较长，仅显示前 1200 行").size(10.0).color(t.date_text));
+                                    }
+                                });
+                            });
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can_restore = selected.is_some();
+                    if ui
+                        .add_enabled(can_restore, egui::Button::new("恢复此版本"))
+                        .on_hover_text("恢复前会把当前内容先存入历史，可再次撤销恢复")
+                        .clicked()
+                    {
+                        restore_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.label(RichText::new("恢复只影响当前便签的 .md 文件").size(10.0).color(t.date_text));
+                });
+            });
+
+        if let Some(name) = clicked_snapshot {
+            self.select_history(Some(name));
+        }
+        if restore_clicked {
+            self.restore_selected_history();
+        } else if close_clicked {
+            self.close_history();
+        }
+    }
+
+    fn render_undo_bar(&mut self, ctx: &Context) {
+        let Some((entry, at)) = self.undo_delete.clone() else { return };
+        if at.elapsed().as_secs() >= 8 {
+            self.undo_delete = None;
+            return;
+        }
+        let t = self.theme();
+        let screen = ctx.screen_rect();
+        let mut undo_clicked = false;
+        egui::Area::new(Id::new("undo_delete_bar"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(screen.center().x - 168.0, screen.bottom() - 86.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(rgba(t.on_bg, 240))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("已把「{}」移到回收站", cut(&entry.display_name, 14)))
+                                    .size(11.5)
+                                    .color(t.bg),
+                            );
+                            if ui
+                                .add(egui::Button::new(RichText::new("撤销").size(11.5).color(t.primary)).frame(false))
+                                .clicked()
+                            {
+                                undo_clicked = true;
+                            }
+                        });
+                    });
+            });
+        if undo_clicked {
+            self.undo_delete_last();
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn modal_backdrop(ctx: &Context, t: &Theme) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("zhiqian_modal_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_black_alpha(if t.is_dark { 160 } else { 96 }),
+            );
+        });
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 系统关闭（Alt+F4 等）与自绘 × 共用同一条保存拦截
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.flush_current().is_err() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if self.conflict.is_some() {
+                    self.notify("请先处理版本冲突再关闭");
+                } else if let Some(err) = self.last_error.clone() {
+                    self.notify(format!("保存失败，已取消关闭：{}", cut(&err, 28)));
+                } else {
+                    self.notify("保存失败，已取消关闭");
+                }
+            }
+        }
+
+        // 快捷键（模态框打开时只响应关闭，避免在后台误改状态）
+        let modal_open = self.conflict.is_some() || self.history_open;
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            if modal_open {
+                self.notify("请先处理当前对话框");
+            } else {
+                self.save_now_explicit();
+            }
+        }
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
+            let folder = self.creation_folder();
+            self.create(&folder, "未命名便签", None);
+        }
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            self.read_mode = !self.read_mode;
+        }
+        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+            ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
+        }
+
+        // 450ms 防抖自动保存；失败后保留 dirty，2 秒后再试
+        if self.dirty_since.is_some() && self.conflict.is_none() {
+            let delay = if self.last_error.is_some() { 2000 } else { 450 };
+            if self.last_save_attempt.elapsed().as_millis() >= delay {
+                let _ = self.flush_current();
+            }
+        }
+
+        // 确认删除 4 秒过期、撤销条 8 秒过期
+        let now = Instant::now();
+        if let Some(until) = self.confirm_delete_until {
+            if now >= until {
+                self.confirm_delete_until = None;
+            }
+        }
+        if let Some((_, at)) = &self.undo_delete {
+            if at.elapsed().as_secs() >= 8 {
+                self.undo_delete = None;
+            }
+        }
+
+        // 每秒检查磁盘上的外部修改
+        if self.last_poll.elapsed().as_millis() >= 1000 {
+            self.last_poll = Instant::now();
+            self.poll_external();
+        }
+
         // 背景桌面
         let t = self.theme();
         let screen = ctx.screen_rect();
@@ -1300,72 +2155,79 @@ impl eframe::App for App {
             );
         }
 
-        // 快捷键
-        if ctx.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.ctrl) {
-            self.save_now();
-            self.notify("已保存到 md 文件");
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::N) && i.modifiers.ctrl) {
-            let folder = if self.tab == "all" { "灵感速记".to_string() } else { self.tab.clone() };
-            self.create(&folder, "未命名便签", None);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::E) && i.modifiers.ctrl) {
-            self.read_mode = !self.read_mode;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) {
-            ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
-        }
-
-        // 自动保存（450ms 防抖）
-        if let Some(due) = self.dirty_since {
-            if due.elapsed().as_millis() >= 450 {
-                self.save_now();
-            }
-        }
-        if self.confirm_delete && self.last_saved.elapsed().as_secs() >= 4 {
-            self.confirm_delete = false;
-        }
-
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let full = ui.available_rect_before_wrap();
             let side_rect = Rect::from_min_max(full.min, pos2(full.left() + 286.0, full.bottom()));
             let stage_rect = Rect::from_min_max(pos2(full.left() + 286.0, full.top()), full.max);
-            let mut side_ui = ui.child_ui(side_rect, Layout::top_down(Align::LEFT), None);
-            let mut stage_ui = ui.child_ui(stage_rect, Layout::top_down(Align::LEFT), None);
+            let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_rect).layout(Layout::top_down(Align::LEFT)));
+            let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect).layout(Layout::top_down(Align::LEFT)));
             self.render_sidebar(ctx, &mut side_ui);
             self.render_stage(ctx, &mut stage_ui);
         });
 
         // 右下角新建按钮
+        let mut fab_clicked = false;
         let screen = ctx.screen_rect();
         egui::Area::new(Id::new("fab"))
             .fixed_pos(pos2(screen.right() - 60.0, screen.bottom() - 58.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let btn = egui::Button::new(
-                    RichText::new("+").size(25.0).color(t.on_primary),
-                )
-                .fill(t.primary)
-                .stroke(Stroke::NONE)
-                .rounding(CornerRadius::same(22))
-                .min_size(Vec2::new(44.0, 44.0));
+                let btn = egui::Button::new(RichText::new("+").size(25.0).color(t.on_primary))
+                    .fill(t.primary)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(22))
+                    .min_size(Vec2::new(44.0, 44.0));
                 if ui.add(btn).clicked() {
-                    let folder = if self.tab == "all" { "灵感速记".to_string() } else { self.tab.clone() };
-                    self.create(&folder, "未命名便签", None);
+                    fab_clicked = true;
                 }
             });
+        if fab_clicked && self.conflict.is_none() && !self.history_open {
+            let folder = self.creation_folder();
+            self.create(&folder, "未命名便签", None);
+        }
 
-        // 提示条
+        // 模态框与浮动提示
+        self.render_conflict(ctx);
+        self.render_history(ctx);
+        self.render_undo_bar(ctx);
+
         if let Some((msg, at)) = &self.toast {
             if at.elapsed().as_millis() < 2200 {
-                let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 32.0), Vec2::new(180.0, 32.0));
+                let toast_rect = Rect::from_min_size(pos2(screen.center().x - 150.0, screen.bottom() - 48.0), Vec2::new(300.0, 32.0));
                 ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("toast")))
-                    .rect_filled(r, CornerRadius::same(5), rgba(t.on_bg, 238));
+                    .rect_filled(toast_rect, CornerRadius::same(5), rgba(t.on_bg, 238));
                 ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("toast")))
-                    .text(r.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(11.5), t.bg);
+                    .text(toast_rect.center(), egui::Align2::CENTER_CENTER, cut(msg, 34), FontId::proportional(11.5), t.bg);
             } else {
                 self.toast = None;
             }
+        }
+
+        // 定时唤醒：没有它，防抖自动保存会在“停手后没有新事件”时迟迟不落盘
+        let mut wait_ms: u64 = 1000u64.saturating_sub(self.last_poll.elapsed().as_millis() as u64).max(16);
+        if self.dirty_since.is_some() && self.conflict.is_none() {
+            let delay = if self.last_error.is_some() { 2000u64 } else { 450u64 };
+            let rem = delay.saturating_sub(self.last_save_attempt.elapsed().as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        if let Some(until) = self.confirm_delete_until {
+            let rem = (until.saturating_duration_since(Instant::now()).as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        if let Some((_, at)) = &self.undo_delete {
+            let rem = 8000u64.saturating_sub(at.elapsed().as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        if let Some((_, at)) = &self.toast {
+            let rem = 2200u64.saturating_sub(at.elapsed().as_millis() as u64).max(16);
+            wait_ms = wait_ms.min(rem);
+        }
+        ctx.request_repaint_after(Duration::from_millis(wait_ms));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.conflict.is_none() {
+            let _ = self.flush_current();
         }
     }
 }
@@ -1376,7 +2238,10 @@ fn test_theme() -> Option<usize> {
 }
 
 fn main() -> eframe::Result {
-    init_dir();
+    // 单实例：第二次启动会唤起已有窗口并直接退出，避免两个进程互相覆盖笔记
+    let Some(_instance_guard) = single_instance::acquire("Local\\ZhiqianNotes.SingleInstance.v1") else {
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
@@ -1392,4 +2257,267 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)) as Box<dyn eframe::App>)),
     )
+}
+
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static APP_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempVault {
+        root: PathBuf,
+    }
+
+    impl TempVault {
+        fn new() -> Self {
+            let id = APP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "zhiqian-app-test-{}-{}-{}",
+                std::process::id(),
+                id,
+                clock::now_ms()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn storage(&self) -> Storage {
+            Storage::new(&self.root)
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn app_with_vault(vault: &TempVault) -> (Context, App, Storage) {
+        let ctx = Context::default();
+        let storage = vault.storage();
+        let app = App::from_storage(&ctx, storage.clone());
+        (ctx, app, storage)
+    }
+
+    fn edit_draft(app: &mut App, content: &str) {
+        app.content = content.to_string();
+        app.title_buf = display_title(content, &stem_of(&app.current));
+        app.mark_dirty();
+    }
+
+    #[test]
+    fn flush_persists_draft_and_creates_history() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        assert_eq!(path, "今日必做/今日必做.md");
+        edit_draft(&mut app, "# 今日必做\n\n- [ ] 我改过的内容\n");
+
+        app.flush_current().unwrap();
+        assert!(app.dirty_since.is_none());
+        assert!(app.last_error.is_none());
+        assert!(fs::read_to_string(vault.root.join(&path)).unwrap().contains("我改过的内容"));
+        assert_eq!(app.current, path, "saving must never rename the file");
+
+        let history = storage.list_history(&path).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(storage.read_history(&path, &history[0].name).unwrap().contains("梳理今天的工作主线"));
+    }
+
+    #[test]
+    fn conflict_with_external_edit_is_never_overwritten_by_autosave() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        edit_draft(&mut app, "# 今日必做\n\n我的草稿\n");
+        fs::write(vault.root.join(&path), "# 今日必做\n\n磁盘上被别的程序改了\n").unwrap();
+
+        assert!(app.flush_current().is_err());
+        assert!(app.conflict.is_some());
+        assert!(app.dirty_since.is_some(), "dirty flag must survive a blocked save");
+        assert_eq!(
+            fs::read_to_string(vault.root.join(&path)).unwrap(),
+            "# 今日必做\n\n磁盘上被别的程序改了\n",
+            "the external version must stay untouched until the user chooses"
+        );
+        assert!(storage.list_history(&path).unwrap().is_empty());
+
+        // Saving a copy keeps both versions and loads the disk version into the editor.
+        app.resolve_conflict_save_copy();
+        assert!(app.conflict.is_none());
+        assert!(app.dirty_since.is_none());
+        assert!(app.content.contains("磁盘上被别的程序改了"));
+        let copy = app
+            .notes
+            .iter()
+            .find(|n| n.path != path && n.content.contains("我的草稿"))
+            .cloned()
+            .expect("draft copy should exist");
+        assert!(copy.path.contains("冲突副本"));
+        assert!(vault.root.join(&copy.path).exists());
+        assert_eq!(
+            fs::read_to_string(vault.root.join(&path)).unwrap(),
+            "# 今日必做\n\n磁盘上被别的程序改了\n"
+        );
+    }
+
+    #[test]
+    fn keeping_draft_overwrites_only_after_snapshotting_disk_version() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        edit_draft(&mut app, "# 今日必做\n\n我的草稿\n");
+        fs::write(vault.root.join(&path), "# 今日必做\n\n磁盘改动\n").unwrap();
+        assert!(app.flush_current().is_err());
+
+        app.resolve_conflict_keep_draft();
+        assert!(app.conflict.is_none());
+        assert!(app.dirty_since.is_none());
+        assert_eq!(fs::read_to_string(vault.root.join(&path)).unwrap(), "# 今日必做\n\n我的草稿\n");
+        let history = storage.list_history(&path).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(storage.read_history(&path, &history[0].name).unwrap(), "# 今日必做\n\n磁盘改动\n");
+    }
+
+    #[test]
+    fn adopting_disk_version_discards_the_draft_without_touching_disk() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        edit_draft(&mut app, "# 今日必做\n\n我的草稿\n");
+        fs::write(vault.root.join(&path), "# 今日必做\n\n磁盘改动\n").unwrap();
+        assert!(app.flush_current().is_err());
+
+        app.resolve_conflict_use_disk();
+        assert!(app.conflict.is_none());
+        assert!(app.dirty_since.is_none());
+        assert_eq!(app.content, "# 今日必做\n\n磁盘改动\n");
+        assert_eq!(fs::read_to_string(vault.root.join(&path)).unwrap(), "# 今日必做\n\n磁盘改动\n");
+    }
+
+    #[test]
+    fn polling_reloads_clean_notes_and_flags_dirty_ones() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+
+        fs::write(vault.root.join(&path), "# 今日必做\n\n外部第一版\n").unwrap();
+        app.poll_external();
+        assert!(app.conflict.is_none());
+        assert!(app.content.contains("外部第一版"));
+        assert_eq!(app.title_buf, "今日必做");
+
+        // External deletion while clean falls back to another note (or empty state).
+        fs::remove_file(vault.root.join(&path)).unwrap();
+        app.poll_external();
+        assert_ne!(app.current, path);
+        assert!(app.current_note().is_some());
+
+        // Switch back by recreating a note manually, then test dirty conflict from polling.
+        let target = "灵感速记/关于笔记方式的一点想法.md";
+        app.open(target);
+        edit_draft(&mut app, "# 关于笔记方式的一点想法\n\n我正在写的新段落\n");
+        fs::write(vault.root.join(target), "# 关于笔记方式的一点想法\n\n外部又改了\n").unwrap();
+        app.poll_external();
+        assert!(app.conflict.is_some());
+        assert!(app.content.contains("我正在写的新段落"), "draft must not be replaced by poll");
+        assert_eq!(app.conflict.as_ref().unwrap().disk_content.as_deref(), Some("# 关于笔记方式的一点想法\n\n外部又改了\n"));
+    }
+
+    #[test]
+    fn externally_deleted_dirty_note_can_be_recreated_from_draft() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        edit_draft(&mut app, "# 今日必做\n\n还没保存的救命草稿\n");
+        fs::remove_file(vault.root.join(&path)).unwrap();
+
+        assert!(app.flush_current().is_err());
+        let conflict = app.conflict.clone().expect("deletion must open a conflict dialog");
+        assert!(conflict.disk_content.is_none());
+
+        app.resolve_conflict_keep_draft();
+        assert!(app.conflict.is_none());
+        assert!(app.dirty_since.is_none());
+        assert_eq!(fs::read_to_string(vault.root.join(&path)).unwrap(), "# 今日必做\n\n还没保存的救命草稿\n");
+    }
+
+    #[test]
+    fn delete_moves_to_trash_and_undo_restores_latest_draft() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        edit_draft(&mut app, "# 今日必做\n\n删除前最后一刻写的内容\n");
+
+        app.delete_current();
+        assert!(!vault.root.join(&path).exists(), "delete must move the file out of the notes folder");
+        assert!(app.undo_delete.is_some());
+        assert!(app.notes.iter().all(|n| n.path != path));
+        let trash_dirs: Vec<_> = fs::read_dir(vault.root.join(".zhiqian/trash")).unwrap().flatten().collect();
+        assert_eq!(trash_dirs.len(), 1);
+
+        app.undo_delete_last();
+        assert!(vault.root.join(&path).exists());
+        assert_eq!(
+            fs::read_to_string(vault.root.join(&path)).unwrap(),
+            "# 今日必做\n\n删除前最后一刻写的内容\n"
+        );
+        assert!(app.notes.iter().any(|n| n.path == path));
+    }
+
+    #[test]
+    fn history_view_compares_and_restores_an_older_version() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        let seeded = app.content.clone();
+
+        edit_draft(&mut app, "# 今日必做\n\n第二版\n");
+        app.flush_current().unwrap();
+        edit_draft(&mut app, "# 今日必做\n\n第三版\n");
+        app.flush_current().unwrap();
+
+        app.open_history();
+        assert!(app.history_open);
+        assert_eq!(app.history_entries.len(), 2);
+        assert_eq!(app.history_selected.as_deref(), Some(app.history_entries[0].name.as_str()));
+        assert!(app.history_diff.iter().any(|l| l.kind == DiffKind::Removed && l.text.contains("第二版")));
+        assert!(app.history_diff.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("第三版")));
+
+        // Pick the oldest snapshot (the seeded content) and restore it.
+        let oldest = app.history_entries.last().unwrap().name.clone();
+        app.select_history(Some(oldest));
+        app.restore_selected_history();
+        assert!(app.history_open);
+        assert_eq!(app.content, seeded);
+        assert_eq!(fs::read_to_string(vault.root.join(&path)).unwrap(), seeded);
+        assert!(app.dirty_since.is_none());
+        // The version replaced by the restore is now preserved as the newest snapshot.
+        let history = storage.list_history(&path).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(storage.read_history(&path, &history[0].name).unwrap(), "# 今日必做\n\n第三版\n");
+        app.close_history();
+        assert!(!app.history_open);
+    }
+
+    #[test]
+    fn failed_flush_keeps_dirty_flag_and_reports_error() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, _storage) = app_with_vault(&vault);
+        let path = app.current.clone();
+        fs::remove_file(vault.root.join(&path)).unwrap();
+        // Simulate an unwritable/official failure path: a directory squatting on the note path.
+        fs::create_dir(vault.root.join(&path)).unwrap();
+        edit_draft(&mut app, "# 今日必做\n\n写不进去\n");
+
+        assert!(app.flush_current().is_err());
+        assert!(app.dirty_since.is_some(), "dirty flag must survive a failed check/save");
+        let err = app.last_error.clone().unwrap_or_default();
+        assert!(err.contains("无法检查文件状态") || err.contains("保存失败"), "unexpected error: {err}");
+        assert!(app.current_note().is_some());
+    }
 }
