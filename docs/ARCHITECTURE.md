@@ -17,7 +17,7 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 
 | 模块 | 是否依赖 egui | 职责 |
 | --- | --- | --- |
-| `markdown.rs` | 否 | `parse_blocks` 保守块解析；`find_matches` ASCII 大小写不敏感非重叠搜索；`paste_url_into` 网址粘贴；`apply_list_continuation` 列表续写；字符/字节/行号换算 |
+| `markdown.rs` | 否 | `parse_blocks` 保守块解析；`find_matches` ASCII 大小写不敏感非重叠搜索；`paste_url_into` 网址粘贴；`apply_list_continuation` 列表续写；`format_selection` 编辑工具栏格式化（行前缀切换、多行编号、行内包裹/占位、链接）；字符/字节/行号换算 |
 | `storage.rs` | 否 | `Storage`：笔记列表、读取、创建、原子保存、历史、重命名、回收站、设置；`Settings` 持久化与夹紧 |
 | `clock.rs` | 否 | 本地时区换算与时间格式化，免去 chrono 依赖 |
 | `diff.rs` | 否 | 历史对比计算 |
@@ -114,6 +114,14 @@ IME 全部直接工作在原始 `.md` 文本上，不需要维护“显示文本
   选区（无选区时选中“链接文字”）。不满足条件则放行给 `TextEdit` 默认粘贴。
 - **文内查找**：`render_find` 是非模态 `Area`，不阻塞编辑器输入；`find_index` 在
   `find_step` 中循环取模；`find_pending_scroll` 触发下一帧在编辑/阅读视图里滚动到匹配行。
+
+- **编辑工具栏**：`render_stage` 在编辑视图（非阅读）标题分隔线下渲染 `MD_TOOLBAR` 一排按钮，
+  点击后以 `editor_sel`（无选区时默认文末）调用 `markdown::format_selection(content, sel, action)`；
+  返回的新文本与新选区写回 `content`、`title_buf`（`display_title`）、`TextEdit::load_state /
+  store_state` 的 `CCursorRange`，并 `request_focus("editor_body")`，随后 `mark_dirty()` 走原有
+  防抖自动保存。块级动作（待办/标题/引用/列表/编号）按行分析缩进、引用链与块标记：
+  全部已是目标标记则取消，否则替换旧标记；行内动作无选区时插入占位文字并选中，方便直接打字替换。
+  `paste_url_into` 会跳过位于已有链接网址括号内的选区，交由 `TextEdit` 普通粘贴替换网址。
 
 ## 6. 回收站
 

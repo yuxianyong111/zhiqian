@@ -1079,6 +1079,8 @@ impl App {
         self.dirty_since = None;
         self.confirm_delete_until = None;
         self.last_save_attempt = Instant::now();
+        self.editor_focus = false;
+        self.editor_sel = None;
         self.close_history();
     }
 
@@ -1934,6 +1936,39 @@ enum WinGlyph {
 
 /// Paint a Windows-style caption button flush against the top-right corner and
 /// return whether it was clicked.
+/// 编辑工具栏按钮：克制的文字按钮，悬停出现浅色药丸底。
+fn md_toolbar_button(ui: &mut Ui, label: &str, tip: &str, t: &Theme) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), t.on_surface_variant);
+    let size = Vec2::new(galley.size().x + 16.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let p = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 42));
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        if resp.hovered() { t.accent } else { t.on_surface_variant },
+    );
+    resp.clicked()
+}
+
+/// 编辑工具栏：只保留最常用的几项，分组用间距区分。
+const MD_TOOLBAR: &[(&str, markdown::FormatAction, &str, u8)] = &[
+    ("待办", markdown::FormatAction::Task, "待办清单（- [ ] ）\n把当前行变成可勾选待办，再点一次取消；选中多行可一起加", 0),
+    ("标题", markdown::FormatAction::Heading, "小标题（## ）\n把当前行变成小标题，再点一次取消", 0),
+    ("引用", markdown::FormatAction::Quote, "引用块（> ）\n摘录别人的话或强调一段内容，再点一次取消", 0),
+    ("列表", markdown::FormatAction::BulletList, "项目列表（- ）\n给选中的每一行加上项目符号，再点一次取消", 1),
+    ("编号", markdown::FormatAction::OrderedList, "有序列表（1. ）\n选中多行会按 1. 2. 3. 自动编号，再点一次取消", 1),
+    ("加粗", markdown::FormatAction::Bold, "加粗（**文字**）\n先选中文字再点；没选文字会插入“加粗文字”并选中，直接打字替换", 2),
+    ("斜体", markdown::FormatAction::Italic, "斜体（*文字*）\n先选中文字再点；再点一次取消", 2),
+    ("代码", markdown::FormatAction::Code, "行内代码（`代码`）\n适合函数名、字段名；先选中文字再点", 2),
+    ("链接", markdown::FormatAction::Link, "链接（[文字](网址)）\n选中文字后点击，会自动选中网址位置，直接粘贴网址即可", 2),
+];
+
 fn win_btn_paint(ui: &Ui, rect: Rect, resp: &egui::Response, t: &Theme, glyph: WinGlyph) -> bool {
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -2027,6 +2062,27 @@ fn new_note_button(ui: &mut Ui, width: f32, height: f32, label: &str, t: &Theme)
 }
 
 impl App {
+    /// 应用编辑工具栏动作：改写内容并把新选区写回编辑器状态，随后把焦点还给编辑区。
+    fn apply_format_action(&mut self, ctx: &Context, editor_id: Id, stem: &str, action: markdown::FormatAction) {
+        let total = self.content.chars().count();
+        let sel = self.editor_sel.unwrap_or((total, total));
+        if let Some((new_content, new_sel)) = markdown::format_selection(&self.content, sel, action) {
+            self.content = new_content;
+            self.title_buf = display_title(&self.content, stem);
+            self.mark_dirty();
+            if let Some(mut st) = TextEdit::load_state(ctx, editor_id) {
+                st.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(new_sel.0),
+                    CCursor::new(new_sel.1),
+                )));
+                TextEdit::store_state(ctx, editor_id, st);
+            }
+            self.editor_sel = Some(new_sel);
+        }
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        self.editor_focus = true;
+    }
+
     fn render_sidebar(&mut self, _ctx: &Context, ui: &mut Ui) {
         let width = ui.available_width();
         let t = self.theme();
@@ -2398,9 +2454,8 @@ impl App {
             [pos2(child.min_rect().left(), child.min_rect().bottom()), pos2(content_rect.right(), child.min_rect().bottom())],
             Stroke::new(1.0_f32, t.outline),
         );
-        child.add_space(6.0);
-
         // 排版三档：正文字号 / 行距 / 编辑区宽度
+        let read_mode = self.read_mode;
         let base = self.settings.font_px();
         let line_mul = self.settings.line_mul();
         let max_w = self
@@ -2411,12 +2466,37 @@ impl App {
         let avail_w = max_w.max(140.0);
         let x_off = ((content_rect.width() - avail_w) * 0.5).max(0.0);
         let body_left = content_rect.left() + x_off;
-        let body_top = child.min_rect().bottom() + 6.0;
-        let body_rect = Rect::from_min_max(pos2(body_left, body_top), pos2(body_left + avail_w, content_rect.bottom()));
-        let read_mode = self.read_mode;
         let query = if self.find_open { self.find_query.trim().to_string() } else { String::new() };
         let editor_id = Id::new("editor_body");
         let style = MdStyle { base, line_mul };
+
+        // Markdown 编辑工具栏：只放最常用的几个，点一下就把标记写进文本，适合不熟悉语法的用户
+        let mut format_action: Option<markdown::FormatAction> = None;
+        if read_mode {
+            child.add_space(6.0);
+        } else {
+            child.add_space(4.0);
+            let mut last_group = 0u8;
+            child.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 4.0);
+                ui.add_space(x_off + 1.0);
+                for (i, (label, act, tip, group)) in MD_TOOLBAR.iter().enumerate() {
+                    if i > 0 && *group != last_group {
+                        ui.add_space(6.0);
+                    }
+                    last_group = *group;
+                    if md_toolbar_button(ui, label, tip, t) {
+                        format_action = Some(*act);
+                    }
+                }
+            });
+            child.add_space(2.0);
+        }
+        if let Some(act) = format_action {
+            self.apply_format_action(ctx, editor_id, &stem, act);
+        }
+        let body_top = child.min_rect().bottom() + 6.0;
+        let body_rect = Rect::from_min_max(pos2(body_left, body_top), pos2(body_left + avail_w, content_rect.bottom()));
 
         // 粘贴网址 → 自动包成 Markdown 链接（有选区则用选中文字做标题，否则插入“链接文字”并选中它）
         if !read_mode && self.editor_focus {
@@ -4821,5 +4901,35 @@ mod app_tests {
         assert!(app.trash_open, "emptying keeps the trash page open with its empty state");
         app.close_trash();
         assert!(!app.trash_open);
+    }
+
+    #[test]
+    fn markdown_toolbar_actions_update_content_selection_and_title() {
+        let vault = TempVault::new();
+        let (ctx, mut app, _storage) = app_with_vault(&vault);
+        let editor_id = Id::new("editor_body");
+        let stem = stem_of(&app.current);
+        app.content = "买牛奶".into();
+        app.editor_sel = Some((3, 3));
+        app.apply_format_action(&ctx, editor_id, &stem, markdown::FormatAction::Task);
+        assert_eq!(app.content, "- [ ] 买牛奶");
+        assert_eq!(app.editor_sel, Some((9, 9)));
+        assert!(app.dirty_since.is_some(), "toolbar edits go through the normal autosave path");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id), "focus returns to the editor after a toolbar click");
+
+        // Inline bold wraps the stored selection and keeps the inner text selected.
+        app.content = "重点内容".into();
+        app.editor_sel = Some((0, 2));
+        app.apply_format_action(&ctx, editor_id, &stem, markdown::FormatAction::Bold);
+        assert_eq!(app.content, "**重点**内容");
+        assert_eq!(app.editor_sel, Some((2, 4)));
+
+        // The title buffer follows the content when a heading prefix is applied.
+        app.content = "正文".into();
+        app.editor_sel = Some((1, 1));
+        app.apply_format_action(&ctx, editor_id, &stem, markdown::FormatAction::Heading);
+        assert_eq!(app.content, "## 正文");
+        assert_eq!(app.editor_sel, Some((4, 4)));
+        assert_eq!(app.title_buf, display_title(&app.content, &stem));
     }
 }

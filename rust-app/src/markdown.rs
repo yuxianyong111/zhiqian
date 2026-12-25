@@ -345,6 +345,11 @@ pub fn paste_url_into(
     };
     let chars: Vec<char> = content.chars().collect();
     let (a, b) = (range_chars.0.min(range_chars.1).min(chars.len()), range_chars.1.max(range_chars.0).min(chars.len()));
+    // 选区正好位于已有链接的网址括号内（例如工具栏刚插入的 https:// 占位）：
+    // 交给普通粘贴直接替换网址，不要再把它当成标签包一层新链接。
+    if a >= 2 && chars[a - 2] == ']' && chars[a - 1] == '(' && chars.get(b) == Some(&')') {
+        return None;
+    }
     let selected: String = chars[a..b].iter().collect();
     let selected_trim = selected.trim();
     let (label, select_label) = if selected_trim.is_empty() {
@@ -429,6 +434,409 @@ pub fn apply_list_continuation(after_newline: &str, cursor_char: usize) -> Optio
     out.push_str(&marker);
     out.push_str(&after_newline[byte..]);
     Some((out, cursor_char + marker.chars().count()))
+}
+
+/// 编辑工具栏的轻量格式化动作：让不熟悉 Markdown 语法的用户也能一键排版。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatAction {
+    Task,
+    Heading,
+    BulletList,
+    OrderedList,
+    Quote,
+    Bold,
+    Italic,
+    Code,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinePrefix {
+    Heading,
+    Quote,
+    Task,
+    Bullet,
+    Ordered,
+}
+
+#[derive(Clone, Debug)]
+struct LineEdit {
+    at: usize,
+    removed: usize,
+    inserted: Vec<char>,
+}
+
+fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            out.push((start, i));
+            start = i + 1;
+        }
+    }
+    out.push((start, chars.len()));
+    out
+}
+
+fn line_index_of(lines: &[(usize, usize)], pos: usize) -> usize {
+    lines.partition_point(|(s, _)| *s <= pos).saturating_sub(1)
+}
+
+fn line_content_end(chars: &[char], start: usize, end: usize) -> usize {
+    if end > start && chars[end - 1] == '\r' {
+        end - 1
+    } else {
+        end
+    }
+}
+
+/// 识别行首（已跳过缩进与引用）的块级标记：标题 / 待办 / 无序列表 / 有序列表。
+fn detect_block_marker(chars: &[char], pos: usize, end: usize) -> Option<(LinePrefix, usize)> {
+    if pos >= end {
+        return None;
+    }
+    let s: String = chars[pos..end].iter().collect();
+    let hashes = s.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        if hashes == s.len() {
+            return Some((LinePrefix::Heading, hashes));
+        }
+        if s.as_bytes().get(hashes) == Some(&b' ') {
+            return Some((LinePrefix::Heading, hashes + 1));
+        }
+    }
+    for p in ["- [ ] ", "- [x] ", "- [X] "] {
+        if s.starts_with(p) {
+            return Some((LinePrefix::Task, 6));
+        }
+    }
+    for p in ["- ", "* ", "+ "] {
+        if s.starts_with(p) {
+            return Some((LinePrefix::Bullet, 2));
+        }
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &s[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return Some((LinePrefix::Ordered, digits + 2));
+        }
+    }
+    None
+}
+
+/// 解析一行开头：缩进长度 + 引用链 + 紧跟的一个块级标记。
+fn analyze_line(chars: &[char], start: usize, end: usize) -> (usize, Vec<(LinePrefix, usize)>) {
+    let mut pos = start;
+    while pos < end && (chars[pos] == ' ' || chars[pos] == '\t') {
+        pos += 1;
+    }
+    let indent = pos - start;
+    let mut out = Vec::new();
+    while pos < end && chars[pos] == '>' {
+        let len = if pos + 1 < end && chars[pos + 1] == ' ' { 2 } else { 1 };
+        out.push((LinePrefix::Quote, len));
+        pos += len;
+        while pos < end && (chars[pos] == ' ' || chars[pos] == '\t') {
+            pos += 1;
+        }
+    }
+    if let Some(found) = detect_block_marker(chars, pos, end) {
+        out.push(found);
+    }
+    (indent, out)
+}
+
+fn map_edit_pos(p: usize, line_i: usize, edits: &[Option<LineEdit>]) -> usize {
+    let mut shift: isize = 0;
+    for (j, ed) in edits.iter().enumerate() {
+        let Some(e) = ed else { continue };
+        if j < line_i {
+            shift += e.inserted.len() as isize - e.removed as isize;
+        } else if j == line_i {
+            if p >= e.at {
+                if p < e.at + e.removed {
+                    let pos = e.at as isize + shift + e.inserted.len() as isize;
+                    return pos.max(0) as usize;
+                }
+                shift += e.inserted.len() as isize - e.removed as isize;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    (p as isize + shift).max(0) as usize
+}
+
+fn matches_at(chars: &[char], pos: usize, pat: &[char]) -> bool {
+    pos <= chars.len() && pat.len() <= chars.len() - pos && chars[pos..pos + pat.len()] == *pat
+}
+
+/// 行内标记（`**` / `*` / `` ` ``）：无选区插入“标记+占位文字+标记”并选中占位文字；
+/// 有选区则包裹选区；再次点击同一标记可取消。
+fn wrap_inline(
+    chars: &[char],
+    a: usize,
+    b: usize,
+    marker: &str,
+    placeholder: &str,
+) -> Option<(String, (usize, usize))> {
+    let m: Vec<char> = marker.chars().collect();
+    let ml = m.len();
+    let ph: Vec<char> = placeholder.chars().collect();
+    let n = chars.len();
+    let (out, sel): (Vec<char>, (usize, usize)) = if a == b {
+        let mut out = Vec::with_capacity(n + ml * 2 + ph.len());
+        out.extend_from_slice(&chars[..a]);
+        out.extend_from_slice(&m);
+        out.extend_from_slice(&ph);
+        out.extend_from_slice(&m);
+        out.extend_from_slice(&chars[a..]);
+        (out, (a + ml, a + ml + ph.len()))
+    } else {
+        let selected = &chars[a..b];
+        let sel_inner_marked = selected.len() > ml * 2
+            && matches_at(selected, 0, &m)
+            && matches_at(selected, selected.len() - ml, &m)
+            && (ml > 1
+                || (selected.get(ml) != Some(&m[0])
+                    && selected.get(selected.len() - ml - 1) != Some(&m[0])));
+        let outside_marked = a >= ml
+            && b + ml <= n
+            && matches_at(chars, a - ml, &m)
+            && matches_at(chars, b, &m)
+            && (ml > 1
+                || ((a < ml + 1 || chars[a - ml - 1] != m[0])
+                    && (b + ml >= n || chars[b + ml] != m[0])));
+        if sel_inner_marked {
+            let mut out = Vec::with_capacity(n - ml * 2);
+            out.extend_from_slice(&chars[..a]);
+            out.extend_from_slice(&selected[ml..selected.len() - ml]);
+            out.extend_from_slice(&chars[b..]);
+            (out, (a, b - ml * 2))
+        } else if outside_marked {
+            let mut out = Vec::with_capacity(n - ml * 2);
+            out.extend_from_slice(&chars[..a - ml]);
+            out.extend_from_slice(&chars[a..b]);
+            out.extend_from_slice(&chars[b + ml..]);
+            (out, (a - ml, b - ml))
+        } else {
+            let mut out = Vec::with_capacity(n + ml * 2);
+            out.extend_from_slice(&chars[..a]);
+            out.extend_from_slice(&m);
+            out.extend_from_slice(selected);
+            out.extend_from_slice(&m);
+            out.extend_from_slice(&chars[b..]);
+            (out, (a + ml, b + ml))
+        }
+    };
+    if out == chars {
+        None
+    } else {
+        Some((out.into_iter().collect(), sel))
+    }
+}
+
+/// 链接：选区文字变成标签并选中网址占位（直接粘贴即可替换）；无选区则选中“链接文字”。
+fn insert_link(chars: &[char], a: usize, b: usize) -> Option<(String, (usize, usize))> {
+    let label: Vec<char> = "链接文字".chars().collect();
+    let url: Vec<char> = "https://".chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() + 20);
+    out.extend_from_slice(&chars[..a]);
+    out.push('[');
+    let label_len;
+    if a == b {
+        out.extend_from_slice(&label);
+        label_len = label.len();
+    } else {
+        out.extend_from_slice(&chars[a..b]);
+        label_len = b - a;
+    }
+    out.push(']');
+    out.extend_from_slice(&chars[b..]);
+    let close_idx = a + 1 + label_len;
+    let mut with_url: Vec<char> = Vec::with_capacity(out.len() + url.len() + 2);
+    with_url.extend_from_slice(&out[..=close_idx]);
+    with_url.push('(');
+    with_url.extend_from_slice(&url);
+    with_url.push(')');
+    with_url.extend_from_slice(&out[close_idx + 1..]);
+    let sel = if a == b {
+        (a + 1, a + 1 + label_len)
+    } else {
+        let us = close_idx + 2;
+        (us, us + url.len())
+    };
+    Some((with_url.into_iter().collect(), sel))
+}
+
+fn ordered_start_before(chars: &[char], lines: &[(usize, usize)], first_line: usize) -> u32 {
+    if first_line == 0 {
+        return 1;
+    }
+    let (s, ef) = lines[first_line - 1];
+    let end = line_content_end(chars, s, ef);
+    let (indent, prefixes) = analyze_line(chars, s, end);
+    for (idx, (k, len)) in prefixes.iter().enumerate() {
+        if *k == LinePrefix::Ordered {
+            let before: usize = prefixes[..idx].iter().map(|(_, l)| *l).sum();
+            let mstart = s + indent + before;
+            let digits: String = chars[mstart..mstart + len - 2].iter().collect();
+            if let Ok(v) = digits.parse::<u32>() {
+                return v.saturating_add(1);
+            }
+        }
+    }
+    1
+}
+
+/// 块级动作：给目标行加/去前缀（待办、标题、列表、引用）。可同时处理多行选区；
+/// 若选中的行已经全部是这种标记，则再次点击视为取消。
+fn format_lines(chars: &[char], a: usize, b: usize, action: FormatAction) -> Option<(String, (usize, usize))> {
+    let lines = line_ranges(chars);
+    let n = chars.len();
+    let a = a.min(n);
+    let mut b = b.min(n);
+    if b > a && b > 0 && chars.get(b - 1) == Some(&'\n') {
+        b -= 1;
+    }
+    let first = line_index_of(&lines, a);
+    let last = line_index_of(&lines, b);
+    let mut edits: Vec<Option<LineEdit>> = vec![None; lines.len()];
+    let mut any = false;
+
+    let mut analyses = Vec::with_capacity(last - first + 1);
+    for i in first..=last {
+        let (s, ef) = lines[i];
+        let end = line_content_end(chars, s, ef);
+        let (indent, prefixes) = analyze_line(chars, s, end);
+        analyses.push((i, s, indent, prefixes));
+    }
+
+    if action == FormatAction::Quote {
+        let all_quoted = analyses
+            .iter()
+            .all(|(_, _, _, p)| p.iter().any(|(k, _)| *k == LinePrefix::Quote));
+        for (i, s, indent, prefixes) in &analyses {
+            let pos = s + indent;
+            let edit = if all_quoted {
+                match prefixes.first() {
+                    Some((LinePrefix::Quote, len)) => LineEdit { at: pos, removed: *len, inserted: Vec::new() },
+                    _ => continue,
+                }
+            } else if prefixes.iter().any(|(k, _)| *k == LinePrefix::Quote) {
+                continue;
+            } else {
+                LineEdit { at: pos, removed: 0, inserted: "> ".chars().collect() }
+            };
+            edits[*i] = Some(edit);
+            any = true;
+        }
+    } else {
+        let target = match action {
+            FormatAction::Task => LinePrefix::Task,
+            FormatAction::Heading => LinePrefix::Heading,
+            FormatAction::BulletList => LinePrefix::Bullet,
+            FormatAction::OrderedList => LinePrefix::Ordered,
+            _ => return None,
+        };
+        let new_prefix = match target {
+            LinePrefix::Task => "- [ ] ",
+            LinePrefix::Heading => "## ",
+            LinePrefix::Bullet => "- ",
+            LinePrefix::Ordered => "1. ",
+            LinePrefix::Quote => unreachable!(),
+        };
+        let all_have = analyses
+            .iter()
+            .all(|(_, _, _, p)| p.iter().any(|(k, _)| *k == target));
+        let mut num = if target == LinePrefix::Ordered {
+            ordered_start_before(chars, &lines, first)
+        } else {
+            0
+        };
+        for (i, s, indent, prefixes) in &analyses {
+            let block = prefixes
+                .iter()
+                .enumerate()
+                .find(|(_, (k, _))| *k != LinePrefix::Quote)
+                .map(|(idx, (k, len))| {
+                    let before: usize = prefixes[..idx].iter().map(|(_, l)| *l).sum();
+                    (s + indent + before, *k, *len)
+                });
+            let edit = if all_have {
+                match block {
+                    Some((at, k, len)) if k == target => LineEdit { at, removed: len, inserted: Vec::new() },
+                    _ => continue,
+                }
+            } else if block.map(|(_, k, _)| k) == Some(target) && target != LinePrefix::Ordered {
+                continue;
+            } else {
+                let (at, removed) = match block {
+                    Some((at, _, len)) => (at, len),
+                    None => {
+                        let after_quotes: usize = s + indent + prefixes.iter().map(|(_, l)| *l).sum::<usize>();
+                        (after_quotes, 0)
+                    }
+                };
+                let inserted: Vec<char> = if target == LinePrefix::Ordered {
+                    let text = format!("{}. ", num);
+                    num += 1;
+                    text.chars().collect()
+                } else {
+                    new_prefix.chars().collect()
+                };
+                LineEdit { at, removed, inserted }
+            };
+            edits[*i] = Some(edit);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() + 16);
+    for (i, &(s, ef)) in lines.iter().enumerate() {
+        let end = line_content_end(chars, s, ef);
+        if let Some(e) = &edits[i] {
+            out.extend_from_slice(&chars[s..e.at]);
+            out.extend_from_slice(&e.inserted);
+            out.extend_from_slice(&chars[e.at + e.removed..end]);
+        } else {
+            out.extend_from_slice(&chars[s..end]);
+        }
+        if end < ef {
+            out.push(chars[end]);
+        }
+        if ef < n {
+            out.push(chars[ef]);
+        }
+    }
+    if out == chars {
+        return None;
+    }
+    let na = map_edit_pos(a, line_index_of(&lines, a), &edits);
+    let nb = map_edit_pos(b, line_index_of(&lines, b), &edits).max(na);
+    Some((out.into_iter().collect(), (na, nb)))
+}
+
+/// 对选区（字符索引，与编辑器光标一致）应用一次工具栏格式化，返回新文本与新选区。
+/// 没有任何变化时返回 `None`。
+pub fn format_selection(content: &str, sel: (usize, usize), action: FormatAction) -> Option<(String, (usize, usize))> {
+    let chars: Vec<char> = content.chars().collect();
+    let n = chars.len();
+    let a = sel.0.min(sel.1).min(n);
+    let b = sel.0.max(sel.1).min(n);
+    match action {
+        FormatAction::Bold => wrap_inline(&chars, a, b, "**", "加粗文字"),
+        FormatAction::Italic => wrap_inline(&chars, a, b, "*", "斜体文字"),
+        FormatAction::Code => wrap_inline(&chars, a, b, "`", "代码"),
+        FormatAction::Link => insert_link(&chars, a, b),
+        _ => format_lines(&chars, a, b, action),
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +959,10 @@ mod tests {
         assert!(paste_url_into("abc", (1, 1), "https://\n").is_none());
         // Multi-line selection falls back to normal paste.
         assert!(paste_url_into("a\nb", (0, 3), "https://a.cn").is_none());
+        // Pasting over the URL placeholder of a toolbar link replaces the URL instead of nesting links.
+        let linked = "看 [Rust](https://)";
+        let sel = (linked.chars().count() - 9, linked.chars().count() - 1);
+        assert!(paste_url_into(linked, sel, "https://www.rust-lang.org").is_none());
     }
 
     #[test]
@@ -598,5 +1010,99 @@ mod tests {
         assert_eq!(char_to_byte(s, 4), "第一行\n".len());
         assert_eq!(line_index_at_char(s, 8), 2);
         assert_eq!(line_index_at_char(s, 999), 2);
+    }
+
+    #[test]
+    fn toolbar_task_bullet_quote_and_heading_toggle_line_prefixes() {
+        // Task: prefix inserted before the text, cursor keeps its place after the marker.
+        let (out, sel) = format_selection("买牛奶", (3, 3), FormatAction::Task).unwrap();
+        assert_eq!(out, "- [ ] 买牛奶");
+        assert_eq!(sel, (9, 9));
+        // Clicking task again removes the marker and restores the cursor.
+        let (out2, sel2) = format_selection(&out, sel, FormatAction::Task).unwrap();
+        assert_eq!(out2, "买牛奶");
+        assert_eq!(sel2, (3, 3));
+        // A checked task counts as a task and can be turned back into plain text.
+        let (out, _) = format_selection("- [x] 完成", (4, 4), FormatAction::Task).unwrap();
+        assert_eq!(out, "完成");
+        // Bullet and task convert into each other.
+        let (out, _) = format_selection("- 项一", (2, 2), FormatAction::Task).unwrap();
+        assert_eq!(out, "- [ ] 项一");
+        let (out, _) = format_selection("- [ ] 项一", (6, 6), FormatAction::BulletList).unwrap();
+        assert_eq!(out, "- 项一");
+        // Quote keeps an existing list marker and toggles off one level.
+        let (out, _) = format_selection("- 项一", (0, 0), FormatAction::Quote).unwrap();
+        assert_eq!(out, "> - 项一");
+        let (out, _) = format_selection(&out, (0, 0), FormatAction::Quote).unwrap();
+        assert_eq!(out, "- 项一");
+        // Indentation is preserved.
+        let (out, _) = format_selection("  普通", (2, 2), FormatAction::Task).unwrap();
+        assert_eq!(out, "  - [ ] 普通");
+        // Heading toggles on and off.
+        let (out, _) = format_selection("小节", (0, 0), FormatAction::Heading).unwrap();
+        assert_eq!(out, "## 小节");
+        let (out, _) = format_selection(&out, (1, 1), FormatAction::Heading).unwrap();
+        assert_eq!(out, "小节");
+        // Quote on an empty line still creates a quote line.
+        assert!(format_selection("", (0, 0), FormatAction::Quote).is_some());
+    }
+
+    #[test]
+    fn toolbar_ordered_list_numbers_selected_lines_and_continues() {
+        let (out, sel) = format_selection("甲\n乙\n丙", (0, 5), FormatAction::OrderedList).unwrap();
+        assert_eq!(out, "1. 甲\n2. 乙\n3. 丙");
+        let picked: String = out.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        assert_eq!(picked, "甲\n2. 乙\n3. 丙");
+        // Applying it again to the whole list removes the numbers.
+        let (out, _) = format_selection(&out, (0, 15), FormatAction::OrderedList).unwrap();
+        assert_eq!(out, "甲\n乙\n丙");
+        // A new line after "1. " continues from 2.
+        let (out, sel) = format_selection("1. 甲\n", (5, 5), FormatAction::OrderedList).unwrap();
+        assert_eq!(out, "1. 甲\n2. ");
+        assert_eq!(sel, (8, 8));
+        // Switching a bulleted list to ordered replaces the markers with numbers.
+        let (out, _) = format_selection("- 甲\n- 乙", (0, 7), FormatAction::OrderedList).unwrap();
+        assert_eq!(out, "1. 甲\n2. 乙");
+    }
+
+    #[test]
+    fn toolbar_inline_marks_wrap_toggle_and_insert_placeholders() {
+        // Bold with no selection inserts a placeholder and selects it for typing over.
+        let (out, sel) = format_selection("写点东西", (0, 0), FormatAction::Bold).unwrap();
+        assert_eq!(out, "**加粗文字**写点东西");
+        let picked: String = out.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        assert_eq!(picked, "加粗文字");
+        // Selecting text inside an existing bold span removes the markers.
+        let wrapped = "先看 **这一段** 吧";
+        let a = "先看 **".chars().count();
+        let b = a + "这一段".chars().count();
+        let (out, sel) = format_selection(wrapped, (a, b), FormatAction::Bold).unwrap();
+        assert_eq!(out, "先看 这一段 吧");
+        assert_eq!(sel, (a - 2, b - 2));
+        // Wrapping a plain selection keeps the inner text selected.
+        let (out, sel) = format_selection("重点", (0, 2), FormatAction::Bold).unwrap();
+        assert_eq!(out, "**重点**");
+        assert_eq!(sel, (2, 4));
+        // Italic never eats one star of a bold marker.
+        let (out, sel) = format_selection("**重点**", (2, 4), FormatAction::Italic).unwrap();
+        assert_eq!(out, "***重点***");
+        assert_eq!(sel, (3, 5));
+        // Italic toggles off when applied to its own span.
+        let (out, _) = format_selection("*斜体*", (1, 3), FormatAction::Italic).unwrap();
+        assert_eq!(out, "斜体");
+        // Inline code.
+        let (out, sel) = format_selection("调用 run_job 完成", (3, 10), FormatAction::Code).unwrap();
+        assert_eq!(out, "调用 `run_job` 完成");
+        assert_eq!(sel, (4, 11));
+        // Link: label from selection and URL placeholder selected for pasting.
+        let (out, sel) = format_selection("看 Rust 官网", (2, 6), FormatAction::Link).unwrap();
+        assert_eq!(out, "看 [Rust](https://) 官网");
+        let picked: String = out.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        assert_eq!(picked, "https://");
+        // Link without a selection selects the default label.
+        let (out, sel) = format_selection("", (0, 0), FormatAction::Link).unwrap();
+        assert_eq!(out, "[链接文字](https://)");
+        let picked: String = out.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        assert_eq!(picked, "链接文字");
     }
 }
