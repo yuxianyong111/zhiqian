@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod assets;
+mod autostart;
 mod clock;
 mod diff;
 mod markdown;
@@ -50,9 +51,11 @@ struct Theme {
     search_bg: Color32,
     desk: Color32,
     is_dark: bool,
+    /// 木质手帐：木纹桌面 / 木纹侧栏、线圈便签卡、顶部线圈的主纸面、胶囊搜索框
+    wood: bool,
 }
 
-const THEMES: [Theme; 5] = [
+const THEMES: [Theme; 6] = [
     Theme {
         name: "暖白纸感",
         bg: Color32::from_rgb(255, 248, 240),
@@ -71,6 +74,7 @@ const THEMES: [Theme; 5] = [
         search_bg: Color32::from_rgb(240, 232, 222),
         desk: Color32::from_rgb(231, 225, 213),
         is_dark: false,
+        wood: false,
     },
     Theme {
         name: "深夜便签",
@@ -90,6 +94,7 @@ const THEMES: [Theme; 5] = [
         search_bg: Color32::from_rgb(42, 42, 42),
         desk: Color32::from_rgb(14, 14, 14),
         is_dark: true,
+        wood: false,
     },
     Theme {
         name: "iPhone 备忘录",
@@ -109,6 +114,7 @@ const THEMES: [Theme; 5] = [
         search_bg: Color32::from_rgb(229, 229, 234),
         desk: Color32::from_rgb(224, 224, 232),
         is_dark: false,
+        wood: false,
     },
     Theme {
         name: "Bear 极简",
@@ -128,6 +134,7 @@ const THEMES: [Theme; 5] = [
         search_bg: Color32::from_rgb(240, 240, 240),
         desk: Color32::from_rgb(233, 233, 233),
         is_dark: false,
+        wood: false,
     },
     Theme {
         name: "电报",
@@ -147,6 +154,28 @@ const THEMES: [Theme; 5] = [
         search_bg: Color32::from_rgb(245, 245, 245),
         desk: Color32::from_rgb(238, 240, 242),
         is_dark: false,
+        wood: false,
+    },
+    // 第 6 套：木质手帐（v0.3.0）——深胡桃木桌面 + 浅色木纹侧栏 + 米色线圈便签纸
+    Theme {
+        name: "木质手帐",
+        bg: Color32::from_rgb(246, 236, 214),
+        surface: Color32::from_rgb(252, 245, 228),
+        surface_variant: Color32::from_rgb(208, 174, 128),
+        on_bg: Color32::from_rgb(56, 40, 26),
+        on_surface: Color32::from_rgb(60, 44, 30),
+        on_surface_variant: Color32::from_rgb(104, 76, 50),
+        primary: Color32::from_rgb(200, 126, 58),
+        accent: Color32::from_rgb(146, 80, 34),
+        on_primary: Color32::from_rgb(255, 250, 240),
+        secondary: Color32::from_rgb(118, 134, 92),
+        outline: Color32::from_rgb(196, 168, 128),
+        divider: Color32::from_rgb(222, 200, 168),
+        date_text: Color32::from_rgb(110, 82, 56),
+        search_bg: Color32::from_rgb(247, 238, 218),
+        desk: Color32::from_rgb(118, 82, 52),
+        is_dark: false,
+        wood: true,
     },
 ];
 
@@ -771,6 +800,8 @@ fn paint_paper(
     fold: bool,
     t: &Theme,
 ) {
+    let tape = tape && !t.wood;
+    let fold = fold && !t.wood;
     let sh = [
         (8.0, 9.0, 0.04),
         (4.0, 4.0, 0.06),
@@ -827,11 +858,317 @@ fn paint_paper(
         let fold_line = if t.is_dark { rgba(Color32::from_rgb(255, 255, 255), 40) } else { Color32::from_rgba_unmultiplied(140, 122, 96, 55) };
         painter.line_segment([p[0], p[1]], Stroke::new(1.0_f32, fold_line));
     }
+    if t.wood {
+        // 木质手帐：主纸面顶部做成线圈本——一排打孔 + 金属线圈环
+        let usable = (rect.width() - 136.0).max(80.0);
+        let n = ((usable / 27.0).floor().max(6.0)) as usize;
+        let step = usable / n as f32;
+        let ring = Color32::from_rgb(92, 68, 46);
+        let ring_hi = rgba(Color32::from_rgb(236, 216, 182), 150);
+        let hole = rgba(Color32::from_rgb(60, 44, 30), 88);
+        for i in 0..=n {
+            let cx = rect.left() + 68.0 + step * i as f32;
+            painter.circle_filled(pos2(cx, rect.top() + 14.0), 3.4, hole);
+            let c = pos2(cx, rect.top() + 3.0);
+            let shape = ellipse_pts(c, 6.8, 10.0);
+            painter.add(Shape::closed_line(shape, Stroke::new(2.3_f32, ring)));
+            painter.add(Shape::closed_line(
+                ellipse_pts(pos2(c.x - 1.3, c.y - 0.9), 4.2, 7.6),
+                Stroke::new(0.9_f32, ring_hi),
+            ));
+        }
+    }
     painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, t.outline), StrokeKind::Inside);
 }
 
 fn pos2(x: f32, y: f32) -> Pos2 {
     Pos2::new(x, y)
+}
+
+fn ellipse_pts(center: Pos2, rx: f32, ry: f32) -> Vec<Pos2> {
+    (0..24)
+        .map(|i| {
+            let a = i as f32 / 24.0 * std::f32::consts::TAU;
+            center + Vec2::new(a.cos() * rx, a.sin() * ry)
+        })
+        .collect()
+}
+
+/// 程序化木纹：底色 + 沿水平方向起伏的长纹 + 细纹 + 两处木节。
+/// 只依赖 painter，不需要贴图；`alpha` 控制纹路深浅，`seed` 让不同面板纹路错开。
+fn paint_wood(
+    painter: &egui::Painter,
+    rect: Rect,
+    base: Color32,
+    dark: Color32,
+    light: Color32,
+    alpha: u8,
+    seed: f32,
+) {
+    painter.rect_filled(rect, CornerRadius::ZERO, base);
+    if rect.height() < 4.0 || rect.width() < 8.0 {
+        return;
+    }
+    let mut y = rect.top() + 4.0;
+    let mut i = 0u32;
+    while y < rect.bottom() + 4.0 {
+        let phase = seed + i as f32 * 0.83;
+        let amp = 2.0 + ((i * 7) % 5) as f32 * 0.85;
+        let freq = 0.0055 + ((i * 3) % 4) as f32 * 0.0016;
+        let mut pts: Vec<Pos2> = Vec::new();
+        let mut x = rect.left() - 6.0;
+        while x <= rect.right() + 8.0 {
+            let dy = (x * freq + phase).sin() * amp + (x * freq * 2.6 + phase * 1.4).sin() * amp * 0.35;
+            pts.push(pos2(x, y + dy));
+            x += 13.0;
+        }
+        let is_dark = i % 3 != 0;
+        let col = if is_dark { rgba(dark, alpha) } else { rgba(light, (alpha as f32 * 0.55) as u8) };
+        let w = if i % 7 == 0 { 1.7_f32 } else { 1.0_f32 };
+        painter.add(Shape::line(pts, Stroke::new(w, col)));
+        y += 9.0 + ((i * 5) % 4) as f32 * 2.4;
+        i += 1;
+    }
+    // 木节：两处同心椭圆
+    let knots = [(0.74_f32, 0.22_f32), (0.16, 0.74)];
+    for (k, (fx, fy)) in knots.iter().enumerate() {
+        let c = pos2(rect.left() + rect.width() * fx, rect.top() + rect.height() * fy);
+        for r in 0..3 {
+            let rx = 30.0 - r as f32 * 8.0;
+            let ry = 10.0 - r as f32 * 2.3;
+            let pts = ellipse_pts(c + Vec2::new(k as f32 * 10.0 - 5.0, r as f32 * 1.5), rx, ry);
+            painter.add(Shape::closed_line(pts, Stroke::new(1.3_f32, rgba(dark, (alpha as f32 * 0.9) as u8))));
+        }
+    }
+}
+
+/// 木质手帐主题下侧栏便签卡的三档米色纸（按便签序号轮换，像不同批次的便签纸）。
+const HANDBOOK_PAPER: [(u8, u8, u8); 3] = [(250, 242, 220), (247, 234, 208), (252, 236, 222)];
+
+/// 侧栏的线圈便签卡：米色纸 + 左侧打孔线圈 + 多层投影 + 选中/悬停描边。
+fn paint_handbook_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    paper_idx: usize,
+    active: bool,
+    hovered: bool,
+    t: &Theme,
+    noise: Option<&TextureHandle>,
+) {
+    for (pad, dy, a) in [(9.0_f32, 4.0_f32, 24u8), (4.5, 2.0, 32u8), (1.5, 1.0, 44u8)] {
+        painter.rect_filled(
+            rect.expand(pad).translate(Vec2::new(0.0, dy)),
+            CornerRadius::same(6),
+            rgba(Color32::from_rgb(38, 24, 12), a),
+        );
+    }
+    let (r, g, b) = HANDBOOK_PAPER[paper_idx % HANDBOOK_PAPER.len()];
+    let base = if active { Color32::from_rgb(255, 249, 234) } else { Color32::from_rgb(r, g, b) };
+    let cr = CornerRadius::same(5);
+    painter.rect_filled(rect, cr, base);
+    if let Some(tex) = noise {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(rect.width() / 128.0, rect.height() / 128.0)),
+            Color32::from_white_alpha(16),
+        );
+    }
+    // 左侧装订：打孔 + 线圈环（带一点高光）
+    let hole_x = rect.left() + 14.0;
+    let ring = Color32::from_rgb(86, 62, 40);
+    let mut y = rect.top() + 13.0;
+    while y < rect.bottom() - 7.0 {
+        painter.circle_filled(pos2(hole_x, y), 2.7, rgba(Color32::from_rgb(52, 36, 22), 125));
+        let c = pos2(rect.left() + 5.5, y);
+        painter.add(Shape::closed_line(ellipse_pts(c, 7.4, 4.0), Stroke::new(2.1_f32, ring)));
+        painter.add(Shape::closed_line(
+            ellipse_pts(pos2(c.x - 0.6, c.y - 1.0), 5.0, 2.1),
+            Stroke::new(0.9_f32, rgba(Color32::from_rgb(236, 214, 180), 130)),
+        ));
+        y += 15.0;
+    }
+    if active {
+        painter.rect_stroke(rect, cr, Stroke::new(1.5_f32, t.accent), StrokeKind::Inside);
+    } else if hovered {
+        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, rgba(t.on_bg, 72)), StrokeKind::Inside);
+    } else {
+        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, rgba(t.on_bg, 32)), StrokeKind::Inside);
+    }
+}
+
+/// 五角星顶点（尖朝上）。
+fn star_points(center: Pos2, r: f32) -> Vec<Pos2> {
+    (0..10)
+        .map(|i| {
+            let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let rr = if i % 2 == 0 { r } else { r * 0.44 };
+            center + Vec2::new(ang.cos() * rr, ang.sin() * rr)
+        })
+        .collect()
+}
+
+/// 星标：收藏时为实心金色，未收藏时是淡描边；悬停加深。
+fn paint_star(painter: &egui::Painter, center: Pos2, r: f32, filled: bool, hot: bool, t: &Theme) {
+    let pts = star_points(center, r);
+    if filled {
+        let fill = if hot { t.accent } else { t.primary };
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: pts,
+            closed: true,
+            fill,
+            stroke: Stroke::new(1.0_f32, t.accent).into(),
+        }));
+    } else {
+        let col = if hot { t.on_bg } else { rgba(t.on_surface_variant, 165) };
+        painter.add(Shape::closed_line(pts, Stroke::new(1.15_f32, col)));
+    }
+}
+
+fn rot_around(p: Pos2, c: Pos2, ang: f32) -> Pos2 {
+    let v = p - c;
+    let (s, cos) = ang.sin_cos();
+    c + Vec2::new(v.x * cos - v.y * s, v.x * s + v.y * cos)
+}
+
+/// 撕纸动效时长（毫秒）。超过后真正把便签移入回收站。
+const TEAR_MS: u64 = 620;
+
+/// 正在播放的“撕掉便签”动效。`rect` 是触发瞬间该便签卡在屏幕上的位置。
+#[derive(Clone, Debug)]
+struct TearAnim {
+    path: String,
+    started: Instant,
+    rect: Rect,
+    seed: u32,
+    paper: usize,
+}
+
+/// 撕纸动效：卡片先微微提起 → 锯齿裂口自上而下推进 → 上片向上飘走、下片旋转坠落并淡出。
+fn paint_tear(painter: &egui::Painter, rect: Rect, started: Instant, seed: u32, paper_idx: usize, t: &Theme) {
+    let prog = (started.elapsed().as_secs_f32() / (TEAR_MS as f32 / 1000.0)).clamp(0.0, 1.0);
+    if prog >= 1.0 || rect.width() < 24.0 || rect.height() < 16.0 {
+        return;
+    }
+    let ease = |x: f32| 1.0 - (1.0 - x) * (1.0 - x);
+    let lift = (prog / 0.14).min(1.0);
+    let split = ((prog - 0.10) / 0.40).clamp(0.0, 1.0);
+    let fall = ((prog - 0.44) / 0.56).clamp(0.0, 1.0);
+    let ease_fall = ease(fall);
+
+    let (r, g, b) = HANDBOOK_PAPER[paper_idx % HANDBOOK_PAPER.len()];
+    let paper = Color32::from_rgb(r, g, b);
+    let shadow = Color32::from_rgb(38, 24, 12);
+
+    // 提起阶段：卡片整体略微上浮，带一点要撕开前的抖动
+    let lift_y = -4.0 * lift * (1.0 - ease_fall);
+    let jitter = if split > 0.0 && fall <= 0.0 { (prog * 78.0).sin() * 0.7 } else { 0.0 };
+    let base = rect.translate(Vec2::new(jitter, lift_y));
+
+    // 纸面上的“字迹”：标题、摘要与日期各一条示意线，让撕下的纸片仍看得出是一张写过的便签
+    let ink_lines = [
+        (pos2(base.left() + 26.0, base.top() + 24.0), pos2(base.left() + 96.0, base.top() + 24.0), 2.4_f32, Color32::from_rgb(64, 46, 30)),
+        (pos2(base.left() + 26.0, base.top() + 45.0), pos2(base.left() + 130.0, base.top() + 45.0), 1.4, Color32::from_rgb(128, 100, 72)),
+        (pos2(base.right() - 52.0, base.bottom() - 15.0), pos2(base.right() - 26.0, base.bottom() - 15.0), 1.3, Color32::from_rgb(150, 122, 92)),
+    ];
+    let faded = |c: Color32, a: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8);
+    if split <= 0.0 {
+        painter.rect_filled(base.expand(7.0).translate(Vec2::new(0.0, 5.0)), CornerRadius::same(7), rgba(shadow, 26));
+        painter.rect_filled(base.expand(3.0).translate(Vec2::new(0.0, 3.0)), CornerRadius::same(6), rgba(shadow, 34));
+        painter.rect_filled(base, CornerRadius::same(5), paper);
+        for (a, b, w, c) in ink_lines {
+            painter.line_segment([a, b], Stroke::new(w, c));
+        }
+        painter.rect_stroke(base, CornerRadius::same(5), Stroke::new(1.0_f32, rgba(t.on_bg, 36)), StrokeKind::Inside);
+        return;
+    }
+
+    // 锯齿裂口：固定随机折线，随 split 自上而下扫过卡片
+    const N: usize = 14;
+    let y_line = base.top() + base.height() * split;
+    let jag: Vec<Pos2> = (0..=N)
+        .map(|i| {
+            let h = seed.wrapping_add(i as u32 * 37).wrapping_mul(2654435761) >> 24;
+            let dir = if i % 2 == 0 { -1.0_f32 } else { 1.0 };
+            let zig = dir * (2.6 + (h % 5) as f32 * 1.15);
+            pos2(base.left() + base.width() * i as f32 / N as f32, (y_line + zig).clamp(base.top(), base.bottom()))
+        })
+        .collect();
+
+    let alpha_u = (1.0 - ((prog - 0.66) / 0.34).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let alpha_l = (1.0 - ((prog - 0.50) / 0.42).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+    // 上半片：绕左上角逆时针掀起，向左上方飘走
+    let pivot_up = base.left_top();
+    let ang_up = -0.05 * ease(split) - 0.22 * ease_fall;
+    let drift_u = Vec2::new(-30.0 * ease_fall - 3.0 * ease(split), -36.0 * ease_fall - 2.0 * ease(split));
+    let mut upper_pts: Vec<Pos2> = vec![base.left_top(), base.right_top()];
+    upper_pts.extend(jag.iter().rev().copied());
+    let upper: Vec<Pos2> = upper_pts.into_iter().map(|p| rot_around(p, pivot_up, ang_up) + drift_u).collect();
+
+    // 下半片：绕右下角顺时针翻转，加速坠落
+    let pivot_dn = base.right_bottom();
+    let ang_dn = 0.02 * ease(split) + 0.20 * ease_fall;
+    let drift_l = Vec2::new(10.0 * ease_fall, 26.0 * ease_fall + 70.0 * ease_fall * ease_fall);
+    let mut lower_pts: Vec<Pos2> = jag.clone();
+    lower_pts.push(base.right_bottom());
+    lower_pts.push(base.left_bottom());
+    let lower: Vec<Pos2> = lower_pts.into_iter().map(|p| rot_around(p, pivot_dn, ang_dn) + drift_l).collect();
+
+    let torn_edge = |a: f32| rgba(Color32::from_rgb(255, 251, 240), (210.0 * a) as u8);
+    let ink = |a: f32| rgba(Color32::from_rgb(96, 70, 44), (150.0 * a) as u8);
+
+    // 先画下片（带投影），再画上片，让上片压在上面
+    if alpha_l > 0.01 {
+        let sh: Vec<Pos2> = lower.iter().map(|p| *p + Vec2::new(2.0, 6.0)).collect();
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: sh,
+            closed: true,
+            fill: rgba(shadow, (40.0 * alpha_l) as u8),
+            stroke: Stroke::NONE.into(),
+        }));
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: lower.clone(),
+            closed: true,
+            fill: rgba(paper, (255.0 * alpha_l) as u8),
+            stroke: Stroke::new(1.0_f32, ink(alpha_l)).into(),
+        }));
+        // 撕开处的纤维白边
+        let edge: Vec<Pos2> = jag.iter().map(|p| rot_around(*p, pivot_dn, ang_dn) + drift_l).collect();
+        painter.add(Shape::line(edge, Stroke::new(1.3_f32, torn_edge(alpha_l))));
+    }
+    if alpha_u > 0.01 {
+        let sh: Vec<Pos2> = upper.iter().map(|p| *p + Vec2::new(1.5, 5.0)).collect();
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: sh,
+            closed: true,
+            fill: rgba(shadow, (34.0 * alpha_u) as u8),
+            stroke: Stroke::NONE.into(),
+        }));
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: upper,
+            closed: true,
+            fill: rgba(paper, (255.0 * alpha_u) as u8),
+            stroke: Stroke::new(1.0_f32, ink(alpha_u)).into(),
+        }));
+        let edge: Vec<Pos2> = jag.iter().map(|p| rot_around(*p, pivot_up, ang_up) + drift_u).collect();
+        painter.add(Shape::line(edge, Stroke::new(1.3_f32, torn_edge(alpha_u))));
+    }
+    // 字迹随所在的纸片一起旋转/飘落：裂口上方的线画在上片，下方的线画在下片
+    for (a, b, w, c) in ink_lines {
+        let mid_y = (a.y + b.y) * 0.5;
+        if mid_y <= y_line {
+            if alpha_u > 0.01 {
+                let ta = rot_around(a, pivot_up, ang_up) + drift_u;
+                let tb = rot_around(b, pivot_up, ang_up) + drift_u;
+                painter.line_segment([ta, tb], Stroke::new(w * 0.8, faded(c, alpha_u)));
+            }
+        } else if alpha_l > 0.01 {
+            let ta = rot_around(a, pivot_dn, ang_dn) + drift_l;
+            let tb = rot_around(b, pivot_dn, ang_dn) + drift_l;
+            painter.line_segment([ta, tb], Stroke::new(w * 0.8, faded(c, alpha_l)));
+        }
+    }
 }
 
 fn cut(s: &str, n: usize) -> String {
@@ -903,11 +1240,32 @@ struct App {
     find_focus: bool,
     find_index: usize,
     find_pending_scroll: bool,
+    // 星标收藏（.zhiqian/pins.json）与列表卡片位置（供撕纸动效定位）
+    pins: Vec<String>,
+    card_rects: std::collections::HashMap<String, Rect>,
+    // 撕纸删除动效
+    tear: Option<TearAnim>,
+    // 编辑页头部“⋯”菜单（历史版本 / 星标）
+    more_open: bool,
+    // 开机自启当前状态（以注册表为准，打开设置时刷新）
+    autostart: bool,
     // 编辑器焦点与光标（用于粘贴网址转 Markdown 链接）
     editor_focus: bool,
     editor_sel: Option<(usize, usize)>,
     /// 从托盘/显式退出触发的关闭不受“关闭时最小化到托盘”影响
     force_close: bool,
+}
+
+/// 侧栏列表排序：星标按收藏顺序置顶，其余按最近修改倒序，同时间按路径稳定排序。
+fn note_list_order(a: &Note, b: &Note, pins: &[String]) -> std::cmp::Ordering {
+    let pa = pins.iter().position(|p| p == &a.path);
+    let pb = pins.iter().position(|p| p == &b.path);
+    match (pa, pb) {
+        (Some(ia), Some(ib)) => ia.cmp(&ib).then_with(|| b.updated_at.cmp(&a.updated_at)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path)),
+    }
 }
 
 fn excerpt_md(md: &str) -> String {
@@ -962,6 +1320,10 @@ impl App {
             settings.theme = t;
         }
         let trash_count = storage.list_trash().len();
+        // 星标只保留仍然存在的便签，指向已删除文件的过期星标直接丢弃
+        let mut pins = storage.load_pins();
+        pins.retain(|p| notes.iter().any(|n| &n.path == p));
+        let autostart = autostart::is_enabled();
         let initial = notes.first().cloned();
         let mut current = String::new();
         let mut content = String::new();
@@ -1011,6 +1373,11 @@ impl App {
             find_focus: false,
             find_index: 0,
             find_pending_scroll: false,
+            pins,
+            card_rects: std::collections::HashMap::new(),
+            tear: None,
+            more_open: false,
+            autostart,
             editor_focus: false,
             editor_sel: None,
             force_close: false,
@@ -1369,6 +1736,73 @@ impl App {
         self.change_settings(|s| s.theme = i);
     }
 
+    // ---------- 星标收藏 ----------
+
+    fn is_pinned(&self, path: &str) -> bool {
+        self.pins.iter().any(|p| p == path)
+    }
+
+    /// 切换某条便签的星标并立即写入 `.zhiqian/pins.json`（不动 `.md` 文件）。
+    fn toggle_pin(&mut self, path: &str) {
+        if let Some(i) = self.pins.iter().position(|p| p == path) {
+            self.pins.remove(i);
+        } else if self.notes.iter().any(|n| n.path == path) {
+            // 新收藏的排在最前，后面的按收藏先后
+            self.pins.insert(0, path.to_string());
+        } else {
+            return;
+        }
+        self.pins.retain(|p| self.notes.iter().any(|n| &n.path == p));
+        if let Err(e) = self.storage.save_pins(&self.pins) {
+            self.notify(format!("星标保存失败：{}", cut(&e.to_string(), 30)));
+        }
+    }
+
+    // ---------- 撕纸删除动效 ----------
+
+    /// 不播放动效，立即把便签移入回收站（当前便签走 delete_current，其余走 delete_note_by_path）。
+    fn delete_now(&mut self, path: &str) {
+        if path == self.current {
+            self.delete_current();
+        } else if self.notes.iter().any(|n| n.path == path) {
+            self.delete_note_by_path(path);
+        }
+    }
+
+    /// 删除入口：开启“撕纸动效”且列表里拿得到这张卡的位置时，先播 0.62 秒撕纸再真正删除。
+    fn request_delete(&mut self, path: &str) {
+        self.confirm_delete_until = None;
+        self.more_open = false;
+        if !self.notes.iter().any(|n| n.path == path) {
+            return;
+        }
+        if self.conflict.is_some() || self.dirty_since.is_some() {
+            if self.flush_current().is_err() {
+                self.notify("当前便签尚未安全保存，未删除");
+                return;
+            }
+        }
+        // 上一条还没播完就先落盘，避免两条动效叠在一起
+        if self.tear.is_some() {
+            self.finish_tear();
+        }
+        let rect = if self.settings.paper_tear { self.card_rects.get(path).copied() } else { None };
+        let Some(rect) = rect else {
+            self.delete_now(path);
+            return;
+        };
+        let seed = path.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+        let paper = self.notes.iter().position(|n| n.path == path).unwrap_or(0);
+        self.tear = Some(TearAnim { path: path.to_string(), started: Instant::now(), rect, seed, paper });
+    }
+
+    /// 动效结束（或被打断）：执行真正的删除。
+    fn finish_tear(&mut self) {
+        if let Some(anim) = self.tear.take() {
+            self.delete_now(&anim.path);
+        }
+    }
+
     // ---------- find in note ----------
 
     fn find_matches_now(&self) -> Vec<(usize, usize)> {
@@ -1512,6 +1946,11 @@ impl App {
     }
 
     fn apply_renamed_note(&mut self, old_path: &str, new_rel: &str, new_title: &str) {
+        // 星标跟着改名走
+        if let Some(i) = self.pins.iter().position(|p| p == old_path) {
+            self.pins[i] = new_rel.to_string();
+            let _ = self.storage.save_pins(&self.pins);
+        }
         let mut updated: Option<Note> = None;
         if self.current == old_path {
             self.current = new_rel.to_string();
@@ -2144,10 +2583,23 @@ impl App {
     fn render_sidebar(&mut self, _ctx: &Context, ui: &mut Ui) {
         let width = ui.available_width();
         let t = self.theme();
-        ui.painter().rect_filled(ui.available_rect_before_wrap(), CornerRadius::ZERO, t.surface_variant);
+        let side_rect = ui.available_rect_before_wrap();
+        if t.wood {
+            paint_wood(
+                ui.painter(),
+                side_rect,
+                t.surface_variant,
+                Color32::from_rgb(150, 112, 72),
+                Color32::from_rgb(238, 216, 184),
+                30,
+                1.7,
+            );
+        } else {
+            ui.painter().rect_filled(side_rect, CornerRadius::ZERO, t.surface_variant);
+        }
         ui.painter().line_segment(
             [pos2(width - 1.0, 0.0), pos2(width - 1.0, ui.available_height())],
-            Stroke::new(1.0_f32, t.outline),
+            Stroke::new(1.0_f32, if t.wood { rgba(Color32::from_rgb(56, 38, 22), 110) } else { t.outline }),
         );
 
         ui.add_space(9.0);
@@ -2176,31 +2628,60 @@ impl App {
         }
         ui.add_space(12.0);
 
-        // 搜索（覆盖所有便签与当前未保存草稿）
+        // 搜索（覆盖所有便签与当前未保存草稿）；木质手帐用胶囊搜索框 + 放大镜
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             let w = (ui.available_width() - 16.0).max(120.0);
-            ui.add_sized(
-                [w, 32.0],
-                TextEdit::singleline(&mut self.search)
-                    .id_source("search_box")
-                    .hint_text("搜索便签内容…")
-                    .font(FontId::proportional(11.5))
-                    .frame(true)
-                    .margin(Margin::symmetric(9, 6))
-                    .desired_width((w - 34.0).max(80.0))
-                    .background_color(rgba(t.search_bg, 235))
-                    .text_color(t.on_bg),
-            );
+            if t.wood {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+                let p = ui.painter();
+                let pill = CornerRadius::same(16);
+                p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), pill, rgba(Color32::from_rgb(48, 32, 18), 38));
+                p.rect_filled(rect, pill, t.search_bg);
+                p.rect_stroke(rect, pill, Stroke::new(1.0_f32, rgba(t.on_bg, 36)), StrokeKind::Inside);
+                let lens = pos2(rect.left() + 17.0, rect.center().y - 0.5);
+                let ink = rgba(t.on_surface_variant, 215);
+                p.circle_stroke(lens, 4.4, Stroke::new(1.4_f32, ink));
+                p.line_segment([lens + Vec2::new(3.2, 3.2), lens + Vec2::new(6.8, 6.8)], Stroke::new(1.5_f32, ink));
+                let edit_rect = Rect::from_min_max(pos2(rect.left() + 28.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(edit_rect).layout(Layout::left_to_right(Align::Center)),
+                );
+                child.add(
+                    TextEdit::singleline(&mut self.search)
+                        .id_source("search_box")
+                        .hint_text("搜索便签内容…")
+                        .font(FontId::proportional(11.5))
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .desired_width(edit_rect.width())
+                        .text_color(t.on_bg),
+                );
+            } else {
+                ui.add_sized(
+                    [w, 32.0],
+                    TextEdit::singleline(&mut self.search)
+                        .id_source("search_box")
+                        .hint_text("搜索便签内容…")
+                        .font(FontId::proportional(11.5))
+                        .frame(true)
+                        .margin(Margin::symmetric(9, 6))
+                        .desired_width((w - 34.0).max(80.0))
+                        .background_color(rgba(t.search_bg, 235))
+                        .text_color(t.on_bg),
+                );
+            }
         });
         ui.add_space(10.0);
         ui.separator();
 
-        // 便签列表：不区分分类，统一按最近修改排序；卡片右下角显示月-日，方便按日期找笔记
+        // 便签列表：星标置顶，其余按最近修改排序；卡片右下角显示月-日，方便按日期找笔记
         let kw = self.search.trim().to_lowercase();
         let current = self.current.clone();
         let current_content = self.content.clone();
         let noise = self.noise.clone();
+        let pins = self.pins.clone();
+        let tear_view = self.tear.clone();
         let mut list: Vec<Note> = self
             .notes
             .iter()
@@ -2216,14 +2697,17 @@ impl App {
                 kw_ok.then_some(effective)
             })
             .collect();
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path)));
+        list.sort_by(|a, b| note_list_order(a, b, &pins));
 
         enum NoteAction {
             Open(String),
             Rename(String),
             Delete(String),
+            TogglePin(String),
+            MoveToTop(String),
         }
         let mut action: Option<NoteAction> = None;
+        let mut card_rects_local: Vec<(String, Rect)> = Vec::new();
         let list_h = (ui.available_height() - 40.0).max(100.0);
         ScrollArea::vertical()
             .id_salt("note_list")
@@ -2244,36 +2728,69 @@ impl App {
                     });
                     return;
                 }
-                for n in list.iter() {
+                for (idx, n) in list.iter().enumerate() {
                     let avail = ui.available_width();
                     let card_h = 90.0;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail - 28.0, card_h), Sense::click());
                     let card_rect = Rect::from_min_size(pos2(rect.left() + 14.0, rect.top()), Vec2::new(rect.width(), card_h));
-                    let is_current = n.path == current;
-                    let card_bg = if is_current { t.surface } else { rgba(t.bg, 200) };
-                    if let Some(ref tex) = noise {
-                        paint_paper(ui.painter(), card_rect, card_bg, tex, false, true, true, t);
+                    card_rects_local.push((n.path.clone(), card_rect));
+                    if tear_view.as_ref().map(|a| a.path == n.path).unwrap_or(false) {
+                        // 正在播放撕纸动效：原位留空，动画在列表全部画完后叠在上层
+                        ui.add_space(8.0);
+                        continue;
                     }
-                    if is_current {
-                        ui.painter().rect_stroke(card_rect, CornerRadius::same(4), Stroke::new(1.4_f32, t.accent), StrokeKind::Inside);
-                    } else if resp.hovered() {
-                        ui.painter().rect_stroke(
-                            card_rect,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0_f32, rgba(t.on_surface_variant, 90)),
-                            StrokeKind::Inside,
-                        );
+                    let is_current = n.path == current;
+                    let is_pinned = pins.iter().any(|p| p == &n.path);
+                    if t.wood {
+                        paint_handbook_card(ui.painter(), card_rect, idx, is_current, resp.hovered(), t, noise.as_ref());
+                    } else {
+                        let card_bg = if is_current { t.surface } else { rgba(t.bg, 200) };
+                        if let Some(ref tex) = noise {
+                            paint_paper(ui.painter(), card_rect, card_bg, tex, false, true, true, t);
+                        }
+                        if is_current {
+                            ui.painter().rect_stroke(card_rect, CornerRadius::same(4), Stroke::new(1.4_f32, t.accent), StrokeKind::Inside);
+                        } else if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                card_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, rgba(t.on_surface_variant, 90)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    // 星标：右上角，点一下立即收藏/取消（不会打开便签）
+                    let star_center = pos2(card_rect.right() - 17.0, card_rect.top() + 17.0);
+                    let star_rect = Rect::from_center_size(star_center, Vec2::splat(24.0));
+                    let star_resp = ui
+                        .interact(star_rect, Id::new(("card_star", n.path.as_str())), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if is_pinned { "取消星标" } else { "星标收藏（置顶显示）" });
+                    if star_resp.hovered() {
+                        ui.painter().circle_filled(star_center, 10.5, rgba(t.on_bg, 16));
+                    }
+                    paint_star(ui.painter(), star_center, 6.6, is_pinned, star_resp.hovered(), t);
+                    if star_resp.clicked() {
+                        action = Some(NoteAction::TogglePin(n.path.clone()));
                     }
                     let resp = resp.on_hover_text(format!(
-                        "修改于 {}\n{}\n右键可重命名或删除",
+                        "修改于 {}\n{}\n右键可重命名、星标或删除",
                         clock::format_datetime(n.updated_at),
                         n.path
                     ));
-                    if resp.clicked() {
+                    if resp.clicked() && !star_resp.clicked() {
                         action = Some(NoteAction::Open(n.path.clone()));
                     }
                     resp.context_menu(|ui| {
                         ui.set_min_width(128.0);
+                        if ui.button(if is_pinned { "取消星标" } else { "星标收藏" }).clicked() {
+                            action = Some(NoteAction::TogglePin(n.path.clone()));
+                            ui.close();
+                        }
+                        if !is_current && is_pinned && ui.button("移到列表顶部").clicked() {
+                            action = Some(NoteAction::MoveToTop(n.path.clone()));
+                            ui.close();
+                        }
                         if ui.button("重命名").clicked() {
                             action = Some(NoteAction::Rename(n.path.clone()));
                             ui.close();
@@ -2283,12 +2800,14 @@ impl App {
                             ui.close();
                         }
                     });
+                    let inner_left = if t.wood { card_rect.left() + 25.0 } else { card_rect.left() + 12.0 };
                     let inner = Rect::from_min_max(
-                        pos2(card_rect.left() + 12.0, card_rect.top() + 13.0),
+                        pos2(inner_left, card_rect.top() + 13.0),
                         pos2(card_rect.right() - 12.0, card_rect.bottom() - 9.0),
                     );
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)));
-                    child.label(RichText::new(cut(&n.name, 17)).font(kai(14.5)).color(t.on_bg));
+                    let title_max = if t.wood { 12 } else { 15 };
+                    child.label(RichText::new(cut(&n.name, title_max)).font(kai(14.5)).color(t.on_bg));
                     child.add_space(2.0);
                     child.label(RichText::new(cut(&excerpt_md(&n.content), 21)).size(10.0).color(t.on_surface_variant));
                     child.add_space(3.0);
@@ -2307,12 +2826,26 @@ impl App {
                     });
                     ui.add_space(8.0);
                 }
+                // 撕纸动效画在所有卡片之上
+                if let Some(anim) = tear_view.as_ref() {
+                    paint_tear(ui.painter(), anim.rect, anim.started, anim.seed, anim.paper, t);
+                }
             });
+        self.card_rects = card_rects_local.into_iter().collect();
 
         match action {
             Some(NoteAction::Open(p)) => self.open(&p),
             Some(NoteAction::Rename(p)) => self.begin_rename(&p),
-            Some(NoteAction::Delete(p)) => self.delete_note_by_path(&p),
+            Some(NoteAction::Delete(p)) => self.request_delete(&p),
+            Some(NoteAction::TogglePin(p)) => self.toggle_pin(&p),
+            Some(NoteAction::MoveToTop(p)) => {
+                // 把这张星标便签提到星标组最前（改 .md 修改时间会丢失历史，所以用星标顺序落盘）
+                if let Some(i) = self.pins.iter().position(|x| x == &p) {
+                    let path = self.pins.remove(i);
+                    self.pins.insert(0, path);
+                    let _ = self.storage.save_pins(&self.pins);
+                }
+            }
             None => {}
         }
 
@@ -2346,6 +2879,9 @@ impl App {
         if open_settings {
             self.close_history();
             self.rename = None;
+            self.more_open = false;
+            // 自启状态以注册表为准：外部改过也能立刻看到真实状态
+            self.autostart = autostart::is_enabled();
             self.settings_open = true;
         }
     }
@@ -2418,7 +2954,10 @@ impl App {
             .unwrap_or(false);
         let mut want_mode: Option<bool> = None;
         let mut action_history = false;
+        let mut action_toggle_pin = false;
         let mut action_delete = false;
+        let mut more_clicked = false;
+        let mut more_rect: Option<Rect> = None;
 
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect).layout(Layout::top_down(Align::LEFT)));
         child.horizontal(|ui| {
@@ -2429,7 +2968,7 @@ impl App {
                     .font(kai(27.0))
                     .text_color(t.on_bg)
                     .frame(false)
-                    .desired_width((content_rect.width() - 216.0).max(110.0))
+                    .desired_width((content_rect.width() - 168.0).max(110.0))
                     .margin(Margin::ZERO);
                 if ui.add(tb).changed() {
                     self.content = set_title_in_content(&self.content, &self.title_buf);
@@ -2454,15 +2993,27 @@ impl App {
                 {
                     action_delete = true;
                 }
-                if ui
-                    .add_sized([34.0, 26.0], egui::Button::new(RichText::new("历史").size(10.5).color(t.on_surface_variant)).frame(false))
-                    .on_hover_text("查看并恢复历史版本")
-                    .clicked()
-                {
-                    action_history = true;
+                // “⋯”更多菜单：历史版本 / 星标收藏（历史不常用，收进菜单让头部更安静）
+                // 三个圆点用 painter 画，避免“⋯”在部分回退字体里缺字变成方框
+                let more_col = if self.more_open { t.on_bg } else { t.on_surface_variant };
+                let (mrect, mresp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                let mresp = mresp
+                    .on_hover_text("更多：历史版本 · 星标收藏")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if self.more_open {
+                    ui.painter().rect_filled(mrect, CornerRadius::same(5), rgba(t.on_bg, 18));
+                } else if mresp.hovered() {
+                    ui.painter().rect_filled(mrect, CornerRadius::same(5), rgba(t.on_bg, 12));
                 }
-                ui.add_space(4.0);
-                // 模式切换改为两段都写明的分段控件：当前模式高亮，不再用一个“编辑/阅读”猜是状态还是按钮
+                for dx in [-5.0_f32, 0.0, 5.0] {
+                    ui.painter().circle_filled(pos2(mrect.center().x + dx, mrect.center().y), 1.45, more_col);
+                }
+                more_rect = Some(mrect);
+                if mresp.clicked() {
+                    more_clicked = true;
+                }
+                ui.add_space(2.0);
+                // 模式切换：两段都写明的分段控件，当前模式高亮
                 if let Some(want_read) = mode_switch(ui, self.read_mode, t) {
                     want_mode = Some(want_read);
                 }
@@ -2472,13 +3023,78 @@ impl App {
         if let Some(want_read) = want_mode {
             self.read_mode = want_read;
         }
+        if more_clicked {
+            self.more_open = !self.more_open;
+        }
+        if self.more_open {
+            if let Some(anchor) = more_rect {
+                let menu_w = 172.0;
+                let pos = pos2((anchor.right() - menu_w).max(8.0), anchor.bottom() + 6.0);
+                let pinned_now = self.is_pinned(&note.path);
+                let mut picked: Option<&'static str> = None;
+                let area = egui::Area::new(Id::new("note_more_menu"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(t.surface)
+                            .stroke(Stroke::new(1.0_f32, t.outline))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(6, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(menu_w - 12.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                let pin_label = if pinned_now { "取消星标" } else { "星标收藏" };
+                                for (key, label) in [("history", "历史版本"), (if pinned_now { "unpin" } else { "pin" }, pin_label)] {
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(menu_w - 12.0, 30.0), Sense::click());
+                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 42));
+                                    }
+                                    ui.painter().text(
+                                        pos2(rect.left() + 10.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(11.5),
+                                        t.on_bg,
+                                    );
+                                    if resp.clicked() {
+                                        picked = Some(key);
+                                    }
+                                }
+                            });
+                    });
+                let area_rect = area.response.rect;
+                let pointer = ctx.input(|i| i.pointer.interact_pos());
+                let clicked = ctx.input(|i| i.pointer.any_click());
+                let inside = pointer.map(|p| area_rect.contains(p) || anchor.contains(p)).unwrap_or(false);
+                if clicked && !inside {
+                    self.more_open = false;
+                }
+                match picked {
+                    Some("history") => {
+                        self.more_open = false;
+                        action_history = true;
+                    }
+                    Some(_) => {
+                        self.more_open = false;
+                        action_toggle_pin = true;
+                    }
+                    None => {}
+                }
+            }
+        }
         if action_history {
             self.open_history();
+        }
+        if action_toggle_pin {
+            let p = note.path.clone();
+            self.toggle_pin(&p);
         }
         if action_delete {
             let now = Instant::now();
             if confirm_active {
-                self.delete_current();
+                self.request_delete(&note.path);
                 return;
             } else {
                 self.confirm_delete_until = Some(now + Duration::from_secs(4));
@@ -3187,6 +3803,8 @@ impl App {
         let mut new_shortcuts: Option<bool> = None;
         let mut new_min: Option<bool> = None;
         let mut new_close: Option<bool> = None;
+        let mut new_tear: Option<bool> = None;
+        let mut new_auto: Option<bool> = None;
         let theme_idx = self.settings.theme;
         let cur_font = self.settings.font_size.min(FONT_SIZE_CHOICES.len() - 1);
         let cur_line = self.settings.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
@@ -3194,6 +3812,8 @@ impl App {
         let cur_shortcuts = self.settings.show_shortcuts;
         let cur_min = self.settings.minimize_to_tray;
         let cur_close = self.settings.close_to_tray;
+        let cur_tear = self.settings.paper_tear;
+        let cur_auto = self.autostart;
         let root_display = self.storage.root().display().to_string();
         let scroll_h = (screen.height() - 170.0).clamp(220.0, 640.0);
         egui::Window::new("设置")
@@ -3306,6 +3926,28 @@ impl App {
                         if v != cur_close {
                             new_close = Some(v);
                         }
+                        ui.add_space(6.0);
+                        let v = toggle_row(
+                            ui,
+                            "删除时播放撕纸动效",
+                            "便签卡被撕下后落入回收站（约 0.6 秒）；关闭后点删除立即移除",
+                            cur_tear,
+                            t,
+                        );
+                        if v != cur_tear {
+                            new_tear = Some(v);
+                        }
+                        ui.add_space(6.0);
+                        let v = toggle_row(
+                            ui,
+                            "开机自动启动",
+                            "登录 Windows 后自动打开纸签（只写入当前用户，不需要管理员权限）",
+                            cur_auto,
+                            t,
+                        );
+                        if v != cur_auto {
+                            new_auto = Some(v);
+                        }
 
                         ui.add_space(10.0);
                         ui.separator();
@@ -3362,6 +4004,17 @@ impl App {
         }
         if let Some(v) = new_close {
             self.change_settings(|s| s.close_to_tray = v);
+        }
+        if let Some(v) = new_tear {
+            self.change_settings(|s| s.paper_tear = v);
+        }
+        if let Some(v) = new_auto {
+            match autostart::set_enabled(v) {
+                Ok(()) => self.notify(if v { "已开启开机自启" } else { "已关闭开机自启" }),
+                Err(e) => self.notify(format!("设置开机自启失败：{}", cut(&e, 26))),
+            }
+            // 以注册表实际结果为准，失败时开关不会假装已打开
+            self.autostart = autostart::is_enabled();
         }
         if open_dir {
             self.open_folder();
@@ -4198,6 +4851,15 @@ impl eframe::App for App {
                 self.close_trash();
             } else if self.history_open {
                 self.close_history();
+            } else if self.more_open {
+                self.more_open = false;
+            }
+        }
+
+        // 撕纸动效播放完毕：真正把便签移入回收站（列表在下一帧补位）
+        if let Some(anim) = &self.tear {
+            if anim.started.elapsed().as_millis() as u64 >= TEAR_MS {
+                self.finish_tear();
             }
         }
 
@@ -4279,14 +4941,27 @@ impl eframe::App for App {
         apply_visuals(ctx, t);
         let screen = ctx.screen_rect();
         let bg = ctx.layer_painter(LayerId::background());
-        bg.rect_filled(screen, CornerRadius::ZERO, t.desk);
-        if let Some(ref tex) = self.desk_noise {
-            bg.image(
-                tex.id(),
+        if t.wood {
+            // 木质手帐：整窗铺深胡桃木纹，侧栏与主纸面浮在木面上
+            paint_wood(
+                &bg,
                 screen,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(screen.width() / 128.0, screen.height() / 128.0)),
-                Color32::from_white_alpha(22),
+                t.desk,
+                Color32::from_rgb(72, 46, 26),
+                Color32::from_rgb(176, 132, 88),
+                66,
+                0.0,
             );
+        } else {
+            bg.rect_filled(screen, CornerRadius::ZERO, t.desk);
+            if let Some(ref tex) = self.desk_noise {
+                bg.image(
+                    tex.id(),
+                    screen,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(screen.width() / 128.0, screen.height() / 128.0)),
+                    Color32::from_white_alpha(22),
+                );
+            }
         }
 
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
@@ -4337,6 +5012,10 @@ impl eframe::App for App {
         if let Some((_, at)) = &self.undo_delete {
             let rem = 8000u64.saturating_sub(at.elapsed().as_millis() as u64).max(16);
             wait_ms = wait_ms.min(rem);
+        }
+        if self.tear.is_some() {
+            // 撕纸动效播放中：约 60fps 重绘，播完立刻停
+            wait_ms = wait_ms.min(16);
         }
         if let Some((_, until)) = &self.trash_confirm_delete {
             let rem = (until.saturating_duration_since(Instant::now()).as_millis() as u64).max(16);
@@ -4783,6 +5462,13 @@ mod app_tests {
         assert_eq!(app.settings.theme, 2);
         app.set_theme(9);
         assert_eq!(app.settings.theme, 2, "out-of-range themes are ignored");
+
+        // v0.3.0：第 6 套「木质手帐」可选并持久化
+        app.set_theme(5);
+        assert_eq!(app.theme().name, "木质手帐");
+        assert!(app.theme().wood);
+        assert_eq!(storage.load_settings().theme, 5);
+        assert_eq!(App::from_storage(&Context::default(), storage.clone()).settings.theme, 5);
     }
 
     #[test]
@@ -4969,5 +5655,79 @@ mod app_tests {
         assert_eq!(app.content, "## 正文");
         assert_eq!(app.editor_sel, Some((4, 4)));
         assert_eq!(app.title_buf, display_title(&app.content, &stem));
+    }
+
+    #[test]
+    fn pinned_notes_sort_first_in_pin_order_and_survive_rename() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let idea = "关于笔记方式的一点想法.md";
+        let today = "今日必做.md";
+        assert!(!app.is_pinned(idea));
+
+        app.toggle_pin(idea);
+        assert!(app.is_pinned(idea));
+        assert_eq!(storage.load_pins(), vec![idea.to_string()], "pins live in .zhiqian/pins.json");
+        app.toggle_pin(today);
+        assert_eq!(
+            storage.load_pins(),
+            vec![today.to_string(), idea.to_string()],
+            "newest pinned note goes first"
+        );
+
+        let mut list = app.notes.clone();
+        list.sort_by(|a, b| note_list_order(a, b, &app.pins));
+        assert_eq!(list[0].path, today);
+        assert_eq!(list[1].path, idea);
+
+        app.toggle_pin(today);
+        assert!(!app.is_pinned(today));
+        assert_eq!(storage.load_pins(), vec![idea.to_string()]);
+
+        // 星标跟随重命名，并且不改动 .md 内容中的任何标记
+        app.begin_rename(idea);
+        app.rename.as_mut().unwrap().buf = "改名后的想法".into();
+        app.confirm_rename();
+        assert!(app.is_pinned("改名后的想法.md"), "pin follows the rename");
+        assert!(!app.is_pinned(idea));
+        assert_eq!(storage.load_pins(), vec!["改名后的想法.md".to_string()]);
+
+        let reloaded = App::from_storage(&Context::default(), storage.clone());
+        assert!(reloaded.is_pinned("改名后的想法.md"), "pins survive a restart");
+        assert_eq!(reloaded.notes.len(), 2);
+    }
+
+    #[test]
+    fn deleting_with_paper_tear_animation_defers_removal_until_finished() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        let other = "关于笔记方式的一点想法.md";
+        let card = Rect::from_min_size(pos2(14.0, 100.0), Vec2::new(250.0, 90.0));
+        app.card_rects.insert(other.to_string(), card);
+        assert!(app.settings.paper_tear, "animation is on by default");
+
+        app.request_delete(other);
+        assert!(app.tear.is_some(), "animation starts before the note is removed");
+        assert!(vault.root.join(other).exists(), "file stays on disk while the card is tearing");
+        assert!(app.notes.iter().any(|n| n.path == other));
+        assert!(app.undo_delete.is_none());
+
+        app.finish_tear();
+        assert!(app.tear.is_none());
+        assert!(!vault.root.join(other).exists(), "note moves to trash once the tear finishes");
+        assert!(app.undo_delete.is_some(), "undo bar still appears after the animation");
+        app.undo_delete_last();
+        assert!(vault.root.join(other).exists(), "undo restores the torn note");
+
+        // 关闭动效开关后立即删除，不再等待
+        let current = app.current.clone();
+        app.change_settings(|s| s.paper_tear = false);
+        app.card_rects.insert(current.clone(), card);
+        app.request_delete(&current);
+        assert!(app.tear.is_none(), "no animation when the switch is off");
+        assert!(!vault.root.join(&current).exists());
+        assert!(!storage.load_settings().paper_tear, "switch persists");
+        let reloaded = App::from_storage(&Context::default(), storage.clone());
+        assert!(!reloaded.settings.paper_tear);
     }
 }

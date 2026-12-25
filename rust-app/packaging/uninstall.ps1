@@ -40,6 +40,9 @@ if ($StartMenuDir) {
 # 卸载项
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zhiqian' -Recurse -Force -ErrorAction SilentlyContinue
 
+# 开机自启登记（若设置里开启过）
+Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Zhiqian' -Force -ErrorAction SilentlyContinue
+
 # 程序目录（笔记不在这个目录里，绝对不会动笔记）
 Remove-Item (Join-Path $InstallDir $exeName) -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $InstallDir 'uninstall.ps1') -Force -ErrorAction SilentlyContinue

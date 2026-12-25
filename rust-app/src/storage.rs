@@ -133,6 +133,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Closing the window (X / Alt+F4) hides to tray; quit from the tray menu.
     pub close_to_tray: bool,
+    /// Play the "tear the note off" animation when a note is deleted (v0.3.0).
+    pub paper_tear: bool,
 }
 
 impl Default for Settings {
@@ -145,6 +147,7 @@ impl Default for Settings {
             show_shortcuts: true,
             minimize_to_tray: false,
             close_to_tray: false,
+            paper_tear: true,
         }
     }
 }
@@ -152,7 +155,7 @@ impl Default for Settings {
 impl Settings {
     /// Clamp every tier index into range so a hand-edited JSON can't panic the UI.
     pub fn sanitize(&mut self) {
-        self.theme = self.theme.min(4);
+        self.theme = self.theme.min(5);
         self.font_size = self.font_size.min(FONT_SIZE_CHOICES.len() - 1);
         self.line_height = self.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
         self.content_width = self.content_width.min(CONTENT_WIDTH_CHOICES.len() - 1);
@@ -223,6 +226,11 @@ impl Storage {
         self.meta_dir().join("settings.json")
     }
 
+    /// 星标收藏：只存相对路径列表，不改动任何 `.md` 文件。
+    fn pins_file(&self) -> PathBuf {
+        self.meta_dir().join("pins.json")
+    }
+
     /// Create the vault and metadata directories. New notes live directly in
     /// the vault root: no categories or sample notes are created, and existing
     /// `.md` files are never touched (legacy sub-folder notes stay readable).
@@ -273,6 +281,20 @@ impl Storage {
         let json = serde_json::to_vec_pretty(&clean)
             .map_err(|e| StorageError::msg("保存设置", &self.settings_file(), e.to_string()))?;
         atomic_write(&self.settings_file(), &json)
+    }
+
+    /// 读取星标收藏（`.zhiqian/pins.json`，相对路径数组）。缺失或损坏时返回空列表。
+    pub fn load_pins(&self) -> Vec<String> {
+        fs::read_to_string(self.pins_file())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_pins(&self, pins: &[String]) -> SResult<()> {
+        let json = serde_json::to_vec_pretty(pins)
+            .map_err(|e| StorageError::msg("保存星标", &self.pins_file(), e.to_string()))?;
+        atomic_write(&self.pins_file(), &json)
     }
 
     pub fn safe_path(&self, rel: &str) -> Option<PathBuf> {
@@ -1094,11 +1116,12 @@ mod tests {
         assert_eq!((defaults.font_size, defaults.line_height, defaults.content_width), (1, 1, 1));
         assert!(defaults.show_shortcuts);
         assert!(!defaults.minimize_to_tray && !defaults.close_to_tray);
+        assert!(defaults.paper_tear, "撕纸动效默认开启");
         assert_eq!(defaults.font_px(), 16.0);
         assert_eq!(defaults.line_mul(), 1.95);
         assert_eq!(defaults.content_max_width(), Some(720.0));
 
-        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true };
+        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true, paper_tear: false };
         storage.save_settings(&changed).unwrap();
         assert_eq!(storage.load_settings(), changed);
 
@@ -1108,11 +1131,12 @@ mod tests {
         assert_eq!(migrated.theme, 2);
         assert_eq!(migrated.font_size, 1);
         assert!(migrated.show_shortcuts);
+        assert!(migrated.paper_tear, "旧版 settings.json 没有该字段时默认开启");
 
         // Out-of-range tiers from a hand-edited file are clamped, not trusted.
         fs::write(storage.settings_file(), br#"{"theme": 99, "font_size": 7, "line_height": 9, "content_width": 5}"#).unwrap();
         let clamped = storage.load_settings();
-        assert_eq!((clamped.theme, clamped.font_size, clamped.line_height, clamped.content_width), (4, 2, 2, 2));
+        assert_eq!((clamped.theme, clamped.font_size, clamped.line_height, clamped.content_width), (5, 2, 2, 2));
         assert_eq!(clamped.font_px(), FONT_SIZE_CHOICES[2]);
         assert_eq!(clamped.content_max_width(), None);
 

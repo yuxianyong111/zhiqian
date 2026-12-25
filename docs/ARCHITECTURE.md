@@ -9,6 +9,7 @@
 src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快照 / 回收站 / 设置
               ├─ markdown.rs ─ 块解析 / 搜索 / 列表续写 / 网址粘贴（纯函数，无 UI 依赖）
               ├─ tray.rs ───── Win32 托盘图标、右键菜单、隐藏消息窗口（独立线程）
+              ├─ autostart.rs ─ 开机自启：直调 advapi32 读写 HKCU Run 值
               ├─ assets.rs ─── 内置 logo RGBA / 窗口图标
               ├─ clock.rs ──── 本地时间、MM-DD / YYYY-MM-DD HH:MM / 时间戳
               ├─ diff.rs ───── 历史版本的行级差异（LCS 风格）
@@ -18,10 +19,11 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 | 模块 | 是否依赖 egui | 职责 |
 | --- | --- | --- |
 | `markdown.rs` | 否 | `parse_blocks` 保守块解析；`find_matches` ASCII 大小写不敏感非重叠搜索；`paste_url_into` 网址粘贴；`apply_list_continuation` 列表续写；`format_selection` 编辑工具栏格式化（行前缀切换、多行编号、行内包裹/占位、链接）；字符/字节/行号换算 |
-| `storage.rs` | 否 | `Storage`：笔记列表、读取、创建、原子保存、历史、重命名、回收站、设置；`Settings` 持久化与夹紧 |
+| `storage.rs` | 否 | `Storage`：笔记列表、读取、创建、原子保存、历史、重命名、回收站、设置、星标（`pins.json`）；`Settings` 持久化与夹紧 |
 | `clock.rs` | 否 | 本地时区换算与时间格式化，免去 chrono 依赖 |
 | `diff.rs` | 否 | 历史对比计算 |
 | `tray.rs` | 否（Win32 FFI） | 托盘图标与消息循环 |
+| `autostart.rs` | 否（Win32 FFI） | 开机自启：`is_enabled` / `set_enabled` 直调 `RegOpenKeyExW` / `RegSetValueExW` / `RegDeleteValueW`，只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zhiqian` 值；不拉起 `reg.exe`。测试用 `ZHIQIAN_TEST_RUN_KEY` 指向隔离测试键 |
 | `assets.rs` | 是（仅 `IconData`/`ColorImage` 类型） | 内置 RGBA 资源与颜色图像构造 |
 | `main.rs` | 是 | 主题、字体、Markdown 排版与绘制、所有界面与交互、自动保存与冲突流程、对话框、查找、回收站页面、启动入口 |
 
@@ -32,6 +34,7 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 ├── <标题>.md                     每篇便签一个 UTF-8 Markdown 文件
 └── .zhiqian/
     ├── settings.json             Settings
+    ├── pins.json                 星标收藏：相对路径数组（[]，不改动 .md）
     ├── initialized               初始化为 v2 的标记
     ├── history/<rel>.d/<ts>.md  保存前对旧内容的快照，最多 HISTORY_LIMIT=20 份
     └── trash/<id>/
@@ -51,12 +54,13 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
   "content_width": 1,
   "show_shortcuts": true,
   "minimize_to_tray": false,
-  "close_to_tray": false
+  "close_to_tray": false,
+  "paper_tear": true
 }
 ```
 
 `#[serde(default)]` 保证旧文件缺字段时取默认值；`sanitize()` 把所有索引夹在合法范围
-（`theme` 0..4，其余三档 0..2）。三档对应常量：`FONT_SIZE_CHOICES = [14.0, 16.0, 18.5]`、
+（`theme` 0..5，其余三档 0..2）。三档对应常量：`FONT_SIZE_CHOICES = [14.0, 16.0, 18.5]`、
 `LINE_HEIGHT_CHOICES = [1.65, 1.95, 2.3]`、`CONTENT_WIDTH_CHOICES = [Some(560), Some(720), None]`。
 
 ## 3. 保存、冲突与历史
@@ -154,6 +158,25 @@ IME 全部直接工作在原始 `.md` 文本上，不需要维护“显示文本
   Middle 层；自绘标题栏与所有对话框（设置 / 回收站 / 历史 / 重命名 / 冲突）在 Foreground 层。
   egui 在 `Area` 被点击时会把它提到**所在 order 的顶部**（`areas.move_to_top`），所以遮罩必须与对话框分属不同层：
   同层时点到对话框外侧的遮罩，遮罩就会翻到对话框上面，把对话框盖暗并吞掉全部点击，表现为“打开后卡住”。
+
+## 7.5 主题、星标与撕纸动效（v0.3.0）
+
+- **木质手帐主题**（`THEMES[5]`，`Theme.wood = true`）：`paint_wood()` 用 `Shape::line` 画起伏长纹、
+  细纹与同心椭圆木节，铺在背景层与侧栏；`paint_handbook_card()` 画米色纸（`HANDBOOK_PAPER`
+  三档轮换）、左侧打孔线圈与多层投影；`paint_paper()` 在该主题下跳过胶带/折角，改为纸面顶部
+  一排打孔 + 线圈环；搜索框改为胶囊（`CornerRadius::same(16)`）+ painter 画放大镜。
+- **星标**：`App.pins`（`Vec<String>`，顺序即置顶顺序）持久化到 `.zhiqian/pins.json`；
+  `note_list_order()` 负责排序（星标按 `pins` 下标，其余按 `updated_at` 倒序）；`toggle_pin()`
+  新收藏 `insert(0)` 并清理失效路径；`apply_renamed_note()` 同步改名；`request_delete` 只删不存在的路径。
+- **撕纸动效**：`request_delete(path)` 在开启 `paper_tear` 且能从 `App.card_rects`（每帧侧栏渲染时
+  记录）拿到卡片位置时，只写入 `App.tear = Some(TearAnim { path, started, rect, seed, paper })`，
+  **不立即删除**；该卡片在列表中占位留空，其余卡片仍正常绘制；列表画完后调用 `paint_tear()` 叠在
+  上层：0–10% 上浮、10–50% 锯齿裂口自上而下（固定折线 + 提拉抖动）、44–100% 上片绕左上角逆时针
+  飘走、下片绕右下角顺时针坠落并淡出，字迹示意线随所在纸片一起变换。`update()` 中
+  `elapsed >= TEAR_MS (620ms)` 时调用 `finish_tear()` → `delete_now()` 走原来的删除/撤销流程；
+  动效期间 `request_repaint_after(16ms)`。关闭开关或拿不到卡片位置（如列表被搜索过滤）时直接删除。
+- **头部 `⋯` 菜单**：`App.more_open` + `Area("note_more_menu")`（Foreground，按按钮 rect 右下对齐），
+  菜单项“历史版本”“星标收藏/取消星标”；`⋯` 三点由 painter 绘制避免缺字；点击外部或 `Esc` 关闭。
 
 ## 8. 安装包与卸载
 

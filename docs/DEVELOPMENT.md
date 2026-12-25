@@ -20,7 +20,7 @@
 ## 2. 常用命令
 
 ```powershell
-# 运行全部单元测试（56 个）
+# 运行全部单元测试（64 个）
 cd rust-app
 cargo test --offline
 
