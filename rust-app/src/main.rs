@@ -1936,6 +1936,64 @@ enum WinGlyph {
 
 /// Paint a Windows-style caption button flush against the top-right corner and
 /// return whether it was clicked.
+/// 顶部「编辑 / 阅读」分段切换：两段都写明，当前模式高亮；点击另一段返回目标模式。
+fn mode_switch(ui: &mut Ui, read_mode: bool, t: &Theme) -> Option<bool> {
+    let seg_w = 36.0;
+    let height = 26.0;
+    let size = Vec2::new(seg_w * 2.0 + 4.0, height);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(7), rgba(t.on_bg, if t.is_dark { 22 } else { 10 }));
+    let mut out = None;
+    for (i, label) in ["编辑", "阅读"].iter().enumerate() {
+        let seg = Rect::from_min_size(
+            pos2(rect.left() + 2.0 + i as f32 * seg_w, rect.top() + 2.0),
+            Vec2::new(seg_w, height - 4.0),
+        );
+        let resp = ui
+            .interact(seg, Id::new(("mode_seg", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = (i == 1) == read_mode;
+        let p = ui.painter();
+        if active {
+            p.rect_filled(seg, CornerRadius::same(5), if t.is_dark { rgba(t.primary, 96) } else { t.surface });
+            p.rect_stroke(seg, CornerRadius::same(5), Stroke::new(1.0_f32, rgba(t.accent, 150)), StrokeKind::Inside);
+        } else if resp.hovered() {
+            p.rect_filled(seg, CornerRadius::same(5), rgba(t.primary, 36));
+        }
+        p.text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(10.5),
+            if active { t.accent } else { t.on_surface_variant },
+        );
+        if resp.clicked() && !active {
+            out = Some(i == 1);
+        }
+    }
+    out
+}
+
+/// 窗口置顶图钉：亮起时实心，普通时为线框。
+fn paint_pin(painter: &egui::Painter, center: Pos2, color: Color32, active: bool) {
+    let head = pos2(center.x, center.y - 3.4);
+    let flange_y = center.y + 0.4;
+    if active {
+        painter.circle_filled(head, 2.8, color);
+    } else {
+        painter.circle_stroke(head, 2.8, Stroke::new(1.3_f32, color));
+    }
+    painter.line_segment(
+        [pos2(center.x - 4.4, flange_y), pos2(center.x + 4.4, flange_y)],
+        Stroke::new(1.8_f32, color),
+    );
+    painter.line_segment(
+        [pos2(center.x, flange_y), pos2(center.x, center.y + 5.6)],
+        Stroke::new(1.5_f32, color),
+    );
+}
+
 /// 编辑工具栏按钮：克制的文字按钮，悬停出现浅色药丸底。
 fn md_toolbar_button(ui: &mut Ui, label: &str, tip: &str, t: &Theme) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), t.on_surface_variant);
@@ -2276,7 +2334,7 @@ impl App {
             ui.label(RichText::new(format!("{} 张", self.notes.len())).size(10.0).color(t.date_text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                open_folder = bar_button(ui, "目录", t, t.on_surface_variant);
+                open_folder = bar_button(ui, "文件夹", t, t.on_surface_variant);
             });
         });
         if open_folder {
@@ -2358,8 +2416,7 @@ impl App {
             .confirm_delete_until
             .map(|until| Instant::now() < until)
             .unwrap_or(false);
-        let mut action_toggle = false;
-        let mut action_folder = false;
+        let mut want_mode: Option<bool> = None;
         let mut action_history = false;
         let mut action_delete = false;
 
@@ -2372,7 +2429,7 @@ impl App {
                     .font(kai(27.0))
                     .text_color(t.on_bg)
                     .frame(false)
-                    .desired_width((content_rect.width() - 252.0).max(110.0))
+                    .desired_width((content_rect.width() - 216.0).max(110.0))
                     .margin(Margin::ZERO);
                 if ui.add(tb).changed() {
                     self.content = set_title_in_content(&self.content, &self.title_buf);
@@ -2404,37 +2461,16 @@ impl App {
                 {
                     action_history = true;
                 }
-                if ui
-                    .add_sized([34.0, 26.0], egui::Button::new(RichText::new("目录").size(10.5).color(t.on_surface_variant)).frame(false))
-                    .on_hover_text("打开笔记目录")
-                    .clicked()
-                {
-                    action_folder = true;
-                }
-                let mode_txt = if self.read_mode { "编辑" } else { "阅读" };
-                if ui
-                    .add_sized(
-                        [34.0, 26.0],
-                        egui::Button::new(
-                            RichText::new(mode_txt)
-                                .size(10.5)
-                                .color(if self.read_mode { t.accent } else { t.on_surface_variant }),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text(if self.read_mode { "回到编辑 (Ctrl+E)" } else { "阅读视图 (Ctrl+E)" })
-                    .clicked()
-                {
-                    action_toggle = true;
+                ui.add_space(4.0);
+                // 模式切换改为两段都写明的分段控件：当前模式高亮，不再用一个“编辑/阅读”猜是状态还是按钮
+                if let Some(want_read) = mode_switch(ui, self.read_mode, t) {
+                    want_mode = Some(want_read);
                 }
             });
         });
 
-        if action_toggle {
-            self.read_mode = !self.read_mode;
-        }
-        if action_folder {
-            self.open_folder();
+        if let Some(want_read) = want_mode {
+            self.read_mode = want_read;
         }
         if action_history {
             self.open_history();
@@ -2750,7 +2786,7 @@ impl App {
         let mut step: Option<bool> = None;
         let width = 300.0_f32.min(screen.width() - 32.0);
         egui::Area::new(Id::new("find_bar"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(pos2(screen.right() - width - 18.0, 44.0))
             .show(ctx, |ui| {
                 Frame::new()
@@ -3105,7 +3141,7 @@ impl App {
                 } else {
                     t.on_surface_variant
                 };
-                ui.painter().text(pin_rect.center(), Align2::CENTER_CENTER, "↑", FontId::proportional(13.0), pin_col);
+                paint_pin(ui.painter(), pin_rect.center(), pin_col, pinned);
                 if pin.on_hover_text(if pinned { "取消置顶" } else { "窗口置顶" }).clicked() {
                     do_pin = true;
                 }
@@ -3278,7 +3314,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&root_display).size(11.0).color(t.on_bg));
                         ui.add_space(6.0);
-                        if ghost_button(ui, "打开笔记目录", t, false) {
+                        if ghost_button(ui, "打开笔记文件夹", t, false) {
                             open_dir = true;
                         }
                         ui.add_space(10.0);
@@ -3571,7 +3607,7 @@ impl App {
         let screen = ctx.screen_rect();
         let mut undo_clicked = false;
         egui::Area::new(Id::new("undo_delete_bar"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(pos2(screen.center().x - 168.0, screen.bottom() - 86.0))
             .show(ctx, |ui| {
                 Frame::new()
@@ -3603,8 +3639,10 @@ impl App {
 
 fn modal_backdrop(ctx: &Context, t: &Theme) {
     let screen = ctx.screen_rect();
+    // 遮罩放在 Middle 层：盖住底层主界面、吞掉外侧点击，但永远低于 Foreground 的对话框。
+    // 若与对话框同层，遮罩被点到后会被 egui 提到顶层，反过来盖住对话框，表现为“打开后卡住、点什么都没反应”。
     egui::Area::new(Id::new("zhiqian_modal_backdrop"))
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click());
