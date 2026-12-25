@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub const FOLDERS: [&str; 4] = ["今日必做", "工作记录", "灵感速记", "资料整理"];
 pub const HISTORY_LIMIT: usize = 20;
 const MAX_WALK_DEPTH: usize = 8;
 
@@ -54,6 +53,8 @@ pub struct FileSig {
 pub struct Note {
     pub path: String,
     pub name: String,
+    /// Legacy per-note folder on disk; kept for path handling, not shown as a category.
+    #[allow(dead_code)]
     pub folder: String,
     pub content: String,
     pub color: usize,
@@ -97,6 +98,18 @@ struct TrashMeta {
     original_rel: String,
     file_name: String,
     deleted_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    /// Index into the app's built-in themes; clamped by the UI on load.
+    pub theme: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { theme: 0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,33 +160,22 @@ impl Storage {
         self.root.join(".zhiqian_colors.json")
     }
 
-    /// Create the folder layout and seed starter notes exactly once. Existing
-    /// notes are never overwritten, and an existing vault without a marker is
-    /// treated as already initialised (upgrade from earlier versions).
+    fn settings_file(&self) -> PathBuf {
+        self.meta_dir().join("settings.json")
+    }
+
+    /// Create the vault and metadata directories. New notes live directly in
+    /// the vault root: no categories or sample notes are created, and existing
+    /// `.md` files are never touched (legacy sub-folder notes stay readable).
     pub fn initialize(&self) -> SResult<()> {
         fs::create_dir_all(&self.root).map_err(|e| StorageError::io("创建笔记目录", &self.root, e))?;
-        for folder in FOLDERS {
-            let p = self.root.join(folder);
-            fs::create_dir_all(&p).map_err(|e| StorageError::io("创建分类目录", &p, e))?;
-        }
         let meta = self.meta_dir();
         fs::create_dir_all(&meta).map_err(|e| StorageError::io("创建配置目录", &meta, e))?;
-
         let marker = self.seed_marker();
-        if marker.exists() {
-            return Ok(());
+        if !marker.exists() {
+            atomic_write(&marker, b"v2\n")?;
         }
-
-        let has_existing_note = !self.scan_md_paths().is_empty();
-        if !has_existing_note {
-            for (rel, content) in seed_content() {
-                let full = self.root.join(rel);
-                if !full.exists() {
-                    atomic_write(&full, content.as_bytes())?;
-                }
-            }
-        }
-        atomic_write(&marker, b"v1\n")
+        Ok(())
     }
 
     pub fn load_colors(&self) -> HashMap<String, usize> {
@@ -183,10 +185,29 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    /// Legacy per-note color map (older builds tinted single notes). Kept so
+    /// existing `.zhiqian_colors.json` files keep loading; the UI now stores the
+    /// app-wide theme in `Settings`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_colors(&self, map: &HashMap<String, usize>) -> SResult<()> {
         let json = serde_json::to_vec_pretty(map)
             .map_err(|e| StorageError::msg("保存纸色设置", &self.colors_file(), e.to_string()))?;
         atomic_write(&self.colors_file(), &json)
+    }
+
+    /// App-wide preferences. Missing or unreadable files fall back to defaults
+    /// so a damaged settings file can never block startup.
+    pub fn load_settings(&self) -> Settings {
+        fs::read_to_string(self.settings_file())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> SResult<()> {
+        let json = serde_json::to_vec_pretty(settings)
+            .map_err(|e| StorageError::msg("保存设置", &self.settings_file(), e.to_string()))?;
+        atomic_write(&self.settings_file(), &json)
     }
 
     pub fn safe_path(&self, rel: &str) -> Option<PathBuf> {
@@ -241,18 +262,40 @@ impl Storage {
         })
     }
 
-    /// Create a new note. The filename is fixed from the supplied title and
+    /// Create a new note. An empty `folder` puts the note directly in the vault
+    /// root (the normal UI path); a safe relative folder is still accepted for
+    /// legacy notes and conflict copies. The filename is fixed from `title` and
     /// never renamed implicitly when the H1 changes later.
     pub fn create_note(&self, folder: &str, title: &str, content: &str) -> SResult<Note> {
-        let folder = if FOLDERS.contains(&folder) { folder } else { "灵感速记" };
-        let folder_path = self.root.join(folder);
-        fs::create_dir_all(&folder_path)
-            .map_err(|e| StorageError::io("创建分类目录", &folder_path, e))?;
+        fs::create_dir_all(&self.root).map_err(|e| StorageError::io("创建笔记目录", &self.root, e))?;
+        let folder = folder.trim().replace('\\', "/");
+        let folder = folder.trim_matches('/').to_string();
+        let valid = folder.is_empty()
+            || folder.split('/').all(|p| {
+                !p.is_empty()
+                    && p != "."
+                    && p != ".."
+                    && !p.starts_with('.')
+                    && !p.contains(':')
+                    && !p.chars().any(|c| c.is_control())
+            });
+        if !valid {
+            return Err(StorageError::msg("新建便签", &self.root, format!("无效的保存目录：{}", folder)));
+        }
+        if !folder.is_empty() {
+            let folder_path = self.root.join(&folder);
+            fs::create_dir_all(&folder_path)
+                .map_err(|e| StorageError::io("创建保存目录", &folder_path, e))?;
+        }
         let base = sanitize_filename(title);
 
         for n in 1..=9999u32 {
             let file_stem = if n == 1 { base.clone() } else { format!("{} {}", base, n) };
-            let rel = format!("{}/{}.md", folder, file_stem);
+            let rel = if folder.is_empty() {
+                format!("{}.md", file_stem)
+            } else {
+                format!("{}/{}.md", folder, file_stem)
+            };
             let full = self.root.join(&rel);
             match OpenOptions::new().write(true).create_new(true).open(&full) {
                 Ok(mut file) => {
@@ -271,7 +314,7 @@ impl Storage {
                 Err(e) => return Err(StorageError::io("新建便签", &full, e)),
             }
         }
-        Err(StorageError::msg("新建便签", &folder_path, "同名文件过多，无法生成新文件名"))
+        Err(StorageError::msg("新建便签", &self.root, "同名文件过多，无法生成新文件名"))
     }
 
     /// Save a note atomically. When the existing file differs, its previous
@@ -399,6 +442,70 @@ impl Storage {
         let content = self.read_history(rel, snapshot_name)?;
         self.save_note(rel, &content)?;
         Ok(content)
+    }
+
+    // ---------- rename ----------
+
+    /// Rename a note's file (keeping it in the same directory) and, when the
+    /// file starts with an H1, update that heading too. Refuses to overwrite a
+    /// different existing note. History snapshots follow the new path.
+    pub fn rename_note(&self, rel: &str, new_title: &str) -> SResult<String> {
+        let old_full = self
+            .safe_path(rel)
+            .ok_or_else(|| StorageError::msg("重命名", &self.root, format!("无效的便签路径：{}", rel)))?;
+        if !old_full.is_file() {
+            return Err(StorageError::msg("重命名", &old_full, "文件不存在或已被移走"));
+        }
+        let raw_title = new_title.trim();
+        if raw_title.is_empty() {
+            return Err(StorageError::msg("重命名", &old_full, "名称不能为空"));
+        }
+        let folder = folder_of(rel);
+        let base = sanitize_filename(raw_title);
+        let new_rel = if folder.is_empty() {
+            format!("{}.md", base)
+        } else {
+            format!("{}/{}.md", folder, base)
+        };
+        let new_full = self
+            .safe_path(&new_rel)
+            .ok_or_else(|| StorageError::msg("重命名", &self.root, format!("无效的新路径：{}", new_rel)))?;
+
+        let content = fs::read_to_string(&old_full).map_err(|e| StorageError::io("读取便签", &old_full, e))?;
+        let updated = if extract_h1(&content).is_some() {
+            set_title_in_content(&content, raw_title)
+        } else {
+            content.clone()
+        };
+        let case_only = new_rel != rel && new_rel.to_lowercase() == rel.to_lowercase();
+        if new_rel != rel && !case_only && new_full.exists() {
+            return Err(StorageError::msg("重命名", &new_full, "已存在同名便签"));
+        }
+
+        if new_rel != rel && !case_only {
+            atomic_write(&new_full, updated.as_bytes())?;
+            if let Err(e) = fs::remove_file(&old_full) {
+                let _ = fs::remove_file(&new_full);
+                return Err(StorageError::io("重命名", &old_full, e));
+            }
+            let old_history = self.history_dir(rel);
+            let new_history = self.history_dir(&new_rel);
+            if old_history.exists() && !new_history.exists() {
+                if let Some(parent) = new_history.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::rename(&old_history, &new_history);
+            }
+            return Ok(new_rel);
+        }
+
+        if updated != content || case_only {
+            atomic_write(&old_full, updated.as_bytes())?;
+        }
+        if case_only {
+            fs::rename(&old_full, &new_full).map_err(|e| StorageError::io("重命名", &new_full, e))?;
+        }
+        Ok(new_rel)
     }
 
     // ---------- trash ----------
@@ -566,13 +673,11 @@ fn prune_directory(dir: &Path, limit: usize) {
 
 // ---------- pure helpers ----------
 
+/// Directory part of a note's vault-relative path. Root-level notes return an
+/// empty string; legacy notes inside a sub-folder return that folder.
 pub fn folder_of(rel: &str) -> String {
-    rel.replace('\\', "/")
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("灵感速记")
-        .to_string()
+    let normalized = rel.replace('\\', "/");
+    normalized.rsplit_once('/').map(|(folder, _)| folder.to_string()).unwrap_or_default()
 }
 
 pub fn stem_of(rel: &str) -> String {
@@ -725,27 +830,6 @@ pub fn sanitize_filename(input: &str) -> String {
     s
 }
 
-fn seed_content() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "今日必做/今日必做.md",
-            "# 今日必做\n\n- [x] 梳理今天的工作主线，先定最重要的三件事\n- [ ] 完成数据要素相关材料整理\n- [ ] 回复待办消息，把悬而未决的事项收口\n- [ ] 下班前留 15 分钟，写明天的第一步\n\n> 便签里的 `- [ ]` 就是待办，点一下行首方框即可勾选，直接写回 md 文件。\n\n---\n\n随手记一句：把最难的那件事放在精力最好的时段。\n",
-        ),
-        (
-            "工作记录/工作日志模板.md",
-            "# 工作记录\n\n## 上午\n- \n\n## 下午\n- \n\n## 待跟进\n- [ ] \n\n> 按日期复制或新建便签，文件名即日期，搜索时一眼能找到。\n",
-        ),
-        (
-            "灵感速记/关于笔记方式的一点想法.md",
-            "# 关于笔记方式的一点想法\n\n工具越轻，越容易坚持。\n\n真正好用的笔记软件不该让人先学会一套操作：打开就写，关掉就存，文件就是普通的 `.md`，哪天不用了也能直接拿走。\n\n- 想记工作内容 → 按日期开一张\n- 想记一闪而过的念头 → 一键新建，不分类也没关系\n- 想整理资料 → 标题分级、引用、待办、代码块够用了\n\n**不追求功能全，只追求打开得快、写得顺、放得久。**\n",
-        ),
-        (
-            "资料整理/Markdown 常用写法速查.md",
-            "# Markdown 常用写法速查\n\n## 标题\n`# 一级` · `## 二级` · `### 三级`\n\n## 列表与待办\n- 普通条目\n- [ ] 未完成\n- [x] 已完成\n\n## 引用与强调\n> 引用一段话，适合放摘录和结论\n\n**加粗**  *斜体*  `行内代码`\n\n---\n\n```\n代码块保持原样，适合贴配置、字段、SQL\n```\n\n所有内容都直接对应 md 原文，不绑定私有数据库。\n",
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,29 +866,24 @@ mod tests {
     }
 
     #[test]
-    fn initialize_seeds_once_and_never_overwrites() {
+    fn initialize_creates_layout_without_seeding_or_touching_notes() {
         let vault = TempVault::new();
         let storage = vault.storage();
         storage.initialize().unwrap();
-        let seed = vault.root.join("今日必做/今日必做.md");
-        assert!(seed.exists());
         assert!(storage.seed_marker().exists());
-        let edited = "# 今日必做\n\n- [ ] 我改过这一行\n";
-        fs::write(&seed, edited).unwrap();
+        assert!(vault.root.join(".zhiqian").is_dir());
+        assert!(storage.scan_md_paths().is_empty(), "a fresh vault starts empty: no categories or sample notes");
+        assert!(!vault.root.join("今日必做").exists());
 
+        let note = vault.root.join("已有.md");
+        fs::write(&note, "# 已有\n\n保留我\n").unwrap();
         storage.initialize().unwrap();
-        assert_eq!(fs::read_to_string(&seed).unwrap(), edited);
-
-        // Even if every note is deleted, a marked vault is not re-seeded.
-        for rel in storage.scan_md_paths() {
-            fs::remove_file(storage.safe_path(&rel).unwrap()).unwrap();
-        }
-        storage.initialize().unwrap();
-        assert!(!seed.exists());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# 已有\n\n保留我\n");
+        assert_eq!(storage.scan_md_paths(), vec!["已有.md".to_string()]);
     }
 
     #[test]
-    fn existing_vault_without_marker_is_not_seeded() {
+    fn legacy_vault_without_marker_keeps_and_lists_nested_notes() {
         let vault = TempVault::new();
         let note = vault.root.join("灵感速记/已有.md");
         fs::create_dir_all(note.parent().unwrap()).unwrap();
@@ -812,8 +891,74 @@ mod tests {
         let storage = vault.storage();
         storage.initialize().unwrap();
         assert_eq!(fs::read_to_string(&note).unwrap(), "# 已有\n\n保留我\n");
-        assert!(!vault.root.join("今日必做/今日必做.md").exists());
         assert!(storage.seed_marker().exists());
+        let notes = storage.list_notes(&HashMap::new());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].path, "灵感速记/已有.md");
+        assert_eq!(notes[0].folder, "灵感速记");
+        assert!(!vault.root.join("今日必做").exists());
+    }
+
+    #[test]
+    fn root_notes_ignore_categories_and_reject_unsafe_folders() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        let a = storage.create_note("", "未命名便签", "# 未命名便签\n\n").unwrap();
+        let b = storage.create_note("", "未命名便签", "# 未命名便签\n\n").unwrap();
+        assert_eq!(a.path, "未命名便签.md");
+        assert_eq!(b.path, "未命名便签 2.md");
+        assert!(vault.root.join("未命名便签.md").is_file());
+        assert_eq!(folder_of(&a.path), "");
+        assert_eq!(folder_of("旧分类/旧便签.md"), "旧分类");
+        assert_eq!(storage.list_notes(&HashMap::new()).len(), 2);
+        assert!(storage.create_note("../越界", "坏", "x").is_err());
+        assert!(storage.create_note("a/../b", "坏", "x").is_err());
+    }
+
+    #[test]
+    fn settings_round_trip_and_bad_file_falls_back_to_default() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        assert_eq!(storage.load_settings().theme, 0);
+        storage.save_settings(&Settings { theme: 3 }).unwrap();
+        assert_eq!(storage.load_settings().theme, 3);
+        fs::write(storage.settings_file(), b"not json").unwrap();
+        assert_eq!(storage.load_settings().theme, 0);
+    }
+
+    #[test]
+    fn rename_updates_filename_h1_and_history_and_rejects_collisions() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        let a = storage.create_note("", "旧名字", "# 旧名字\n\n正文\n").unwrap();
+        storage.save_note(&a.path, "# 旧名字\n\n第二版\n").unwrap();
+        assert_eq!(storage.list_history(&a.path).unwrap().len(), 1);
+
+        let renamed = storage.rename_note(&a.path, "新名字").unwrap();
+        assert_eq!(renamed, "新名字.md");
+        assert!(!vault.root.join(&a.path).exists());
+        assert_eq!(fs::read_to_string(vault.root.join(&renamed)).unwrap(), "# 新名字\n\n第二版\n");
+        assert_eq!(storage.list_history(&renamed).unwrap().len(), 1, "history follows the renamed note");
+        assert!(storage.list_history(&a.path).unwrap().is_empty());
+        assert!(storage.rename_note(&renamed, "   ").is_err());
+
+        let back = storage.rename_note(&renamed, "旧名字").unwrap();
+        assert_eq!(back, "旧名字.md");
+        storage.create_note("", "占位", "# 占位\n").unwrap();
+        let err = storage.rename_note(&back, "占位").unwrap_err();
+        assert!(err.detail.contains("同名"));
+        assert!(vault.root.join("占位.md").is_file());
+        assert!(vault.root.join("旧名字.md").is_file());
+
+        // Notes without an H1 keep their bytes; legacy folder notes stay in their folder.
+        storage.create_note("", "无标题正文", "只有正文\n").unwrap();
+        assert_eq!(storage.rename_note("无标题正文.md", "改名后").unwrap(), "改名后.md");
+        assert_eq!(fs::read_to_string(vault.root.join("改名后.md")).unwrap(), "只有正文\n");
+        let legacy = storage.create_note("旧分类", "旧便签", "# 旧便签\n\n旧\n").unwrap();
+        assert_eq!(storage.rename_note(&legacy.path, "新便签").unwrap(), "旧分类/新便签.md");
     }
 
     #[test]
