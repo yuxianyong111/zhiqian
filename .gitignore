@@ -1,0 +1,8 @@
+# Rust build output
+/rust-app/target/
+/build/
+*.pdb
+
+# Local build workspace and assistant notes
+/.build/
+/.workbuddy/
