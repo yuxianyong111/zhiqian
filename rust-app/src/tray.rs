@@ -2,9 +2,10 @@
 //!
 //! A tiny hidden window on a background thread owns the notification-area icon
 //! (`Shell_NotifyIconW`). Left click restores the main window, right click opens
-//! a menu (打开 / 新建便签 / 退出). "新建便签" and "退出" are relayed to the UI
-//! thread through two atomics so closing from the tray still goes through the
-//! normal "save before exit" path in `App::update`.
+//! a menu (打开 / 快速记录 / 新建便签 / 退出). "快速记录" mirrors the global
+//! hotkey, while "新建便签" and "退出" are relayed to the UI thread through two
+//! atomics so closing from the tray still goes through the normal "save before
+//! exit" path in `App::update`.
 //!
 //! The icon bitmap is created at runtime from the raw RGBA asset, so the tray
 //! does not depend on an embedded resource section (which keeps builds working
@@ -14,10 +15,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static NEW_NOTE: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
+static QUICK_CAPTURE: AtomicBool = AtomicBool::new(false);
 
 /// Returns true once when the tray asked for a new note.
 pub fn take_new_note_request() -> bool {
     NEW_NOTE.swap(false, Ordering::SeqCst)
+}
+
+/// Returns true once when the tray asked for the quick-capture shortcut.
+/// The window is already restored by the tray thread; the UI only needs to
+/// put the caret in the editor.
+pub fn take_quick_request() -> bool {
+    QUICK_CAPTURE.swap(false, Ordering::SeqCst)
 }
 
 /// Returns true once when the tray asked the app to quit.
@@ -34,7 +43,7 @@ pub fn spawn() {
 
 #[cfg(windows)]
 mod imp {
-    use super::{NEW_NOTE, QUIT};
+    use super::{NEW_NOTE, QUICK_CAPTURE, QUIT};
     use std::ffi::{c_void, OsStr};
     use std::fs::OpenOptions;
     use std::io::Write;
@@ -69,6 +78,7 @@ mod imp {
     const CMD_OPEN: i32 = 1;
     const CMD_NEW: i32 = 2;
     const CMD_QUIT: i32 = 3;
+    const CMD_QUICK: i32 = 4;
 
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
@@ -349,9 +359,11 @@ mod imp {
             return;
         }
         let open = wide("打开纸签");
+        let quick = wide("快速记录 (Ctrl+Shift+Space)");
         let new = wide("新建便签");
         let quit = wide("退出纸签");
         AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_QUICK as usize, quick.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_NEW as usize, new.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, quit.as_ptr());
@@ -365,6 +377,11 @@ mod imp {
             CMD_OPEN => {
                 log("menu: open");
                 show_main_window();
+            }
+            CMD_QUICK => {
+                log("menu: quick");
+                show_main_window();
+                QUICK_CAPTURE.store(true, Ordering::SeqCst);
             }
             CMD_NEW => {
                 log("menu: new");

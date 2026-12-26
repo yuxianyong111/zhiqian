@@ -9,6 +9,7 @@
 src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快照 / 回收站 / 设置
               ├─ markdown.rs ─ 块解析 / 搜索 / 列表续写 / 网址粘贴（纯函数，无 UI 依赖）
               ├─ tray.rs ───── Win32 托盘图标、右键菜单、隐藏消息窗口（独立线程）
+              ├─ hotkey.rs ── 全局快捷键 Ctrl+Shift+Space：独立消息线程 + 前台巩固定时器
               ├─ autostart.rs ─ 开机自启：直调 advapi32 读写 HKCU Run 值
               ├─ assets.rs ─── 内置 logo RGBA / 窗口图标
               ├─ clock.rs ──── 本地时间、MM-DD / YYYY-MM-DD HH:MM / 时间戳
@@ -23,6 +24,7 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 | `clock.rs` | 否 | 本地时区换算与时间格式化，免去 chrono 依赖 |
 | `diff.rs` | 否 | 历史对比计算 |
 | `tray.rs` | 否（Win32 FFI） | 托盘图标与消息循环 |
+| `hotkey.rs` | 否（Win32 FFI） | 全局快捷键：独立线程 `RegisterHotKey` + `GetMessageW` 消息循环；命中后由该线程直接 `FindWindowW` + `AttachThreadInput` + `SetForegroundWindow` 把主窗口提到前台（UI 线程可能完全空闲，不能指望它响应），再 `bump_trigger()` 用原子序号通知 UI 聚焦正文。呼出后 `FOCUS_HOLD`（3.5 秒）内用 `SetTimer` 每 120ms 巩固一次前台，避开系统约 1.6 秒的焦点回授；`release_focus_hold()` 让 UI 在用户点走时提前结束。`ZHIQIAN_NO_HOTKEY=1` 可关闭 |
 | `autostart.rs` | 否（Win32 FFI） | 开机自启：`is_enabled` / `set_enabled` 直调 `RegOpenKeyExW` / `RegSetValueExW` / `RegDeleteValueW`，只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Zhiqian` 值；不拉起 `reg.exe`。测试用 `ZHIQIAN_TEST_RUN_KEY` 指向隔离测试键 |
 | `assets.rs` | 是（仅 `IconData`/`ColorImage` 类型） | 内置 RGBA 资源与颜色图像构造 |
 | `main.rs` | 是 | 主题、字体、Markdown 排版与绘制、所有界面与交互、自动保存与冲突流程、对话框、查找、回收站页面、启动入口 |
@@ -177,6 +179,27 @@ IME 全部直接工作在原始 `.md` 文本上，不需要维护“显示文本
   动效期间 `request_repaint_after(16ms)`。关闭开关或拿不到卡片位置（如列表被搜索过滤）时直接删除。
 - **头部 `⋯` 菜单**：`App.more_open` + `Area("note_more_menu")`（Foreground，按按钮 rect 右下对齐），
   菜单项“历史版本”“星标收藏/取消星标”；`⋯` 三点由 painter 绘制避免缺字；点击外部或 `Esc` 关闭。
+
+## 7.6 全局快捷键呼出（v0.4.0）
+
+需求是“在任何程序里按一下就回来写字”，所以不做独立小窗，直接复用主界面。
+
+**为什么必须由热键线程自己提窗口。** 窗口隐藏到托盘后 winit 只在 `WM_PAINT` 派发重绘事件，
+UI 线程可能完全没有消息在跑。此时若只发一个原子标志让 UI 去提窗口，就得先等它醒过来。
+因此 `WM_HOTKEY` 命中后就在热键线程里完成 `FindWindowW`（标题精确匹配 `纸签`，
+排除托盘那个无标题隐藏窗口）、`IsIconic` 时先 `SW_RESTORE`、`AttachThreadInput` 到前台线程后
+`BringWindowToTop` + `SetForegroundWindow` + `SetActiveWindow`，再解锁线程输入队列。
+
+**焦点回授。** 实测 `SetForegroundWindow` 成功后约 1.6 秒，系统会把前台交还给“本该在前台”的
+那个程序。用户这 1.6 秒内若已开始打字，输入就会跑到别的窗口里。对策是呼出后开 3.5 秒的
+`FOCUS_HOLD`：热键线程用 `SetTimer(120ms)` 周期性检查，只有“窗口可见但已不是前台”时才再提一次。
+用户主动点走（UI 侧检测到失焦且有鼠标按下）会提前 `release_focus_hold()`，不长期霸占前台。
+别人新建对话时自己抢焦点属正常行为，不与之对抗。
+
+**UI 侧的收尾。** `App::update` 比对 `hotkey::trigger_seq()`，序号变化说明刚被呼出：
+关掉设置 / 回收站 / 历史 / 查找 / `⋯` 菜单，从阅读态切回编辑态，请求 `editor_body` 焦点，
+目录为空则先建一张“未命名便签”。版本冲突弹窗是唯一例外——那需要人明确选择，呼出不代劳。
+托盘菜单「快速记录」复用同一条路径（托盘线程负责恢复窗口，再置 `QUICK_CAPTURE` 标志）。
 
 ## 8. 安装包与卸载
 

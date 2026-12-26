@@ -4,6 +4,7 @@ mod assets;
 mod autostart;
 mod clock;
 mod diff;
+mod hotkey;
 mod markdown;
 mod single_instance;
 mod storage;
@@ -1254,6 +1255,15 @@ struct App {
     editor_sel: Option<(usize, usize)>,
     /// 从托盘/显式退出触发的关闭不受“关闭时最小化到托盘”影响
     force_close: bool,
+    /// 已处理过的全局热键序号（每个序号只聚焦一次编辑器）
+    last_hotkey_seq: u64,
+    /// 热键呼出的时刻，用于决定何时停止“保持前台”
+    summon_hold_started: Option<Instant>,
+}
+
+/// 呼出后维持前台的时长，与 `hotkey::FOCUS_HOLD` 保持一致。
+fn hotkey_hold_window() -> Duration {
+    Duration::from_millis(3500)
 }
 
 /// 侧栏列表排序：星标按收藏顺序置顶，其余按最近修改倒序，同时间按路径稳定排序。
@@ -1381,6 +1391,8 @@ impl App {
             editor_focus: false,
             editor_sel: None,
             force_close: false,
+            last_hotkey_seq: hotkey::trigger_seq(),
+            summon_hold_started: None,
         };
         // 无干扰截图/冒烟验证用：ZHIQIAN_TEST_VIEW=read|settings|trash|find|rename 启动时直接打开对应界面
         if let Ok(view) = std::env::var("ZHIQIAN_TEST_VIEW") {
@@ -1558,6 +1570,57 @@ impl App {
                 self.last_save_attempt = Instant::now();
                 Err(text)
             }
+        }
+    }
+
+    /// 全局热键或托盘“快速记录”呼出后的收尾动作：窗口已被提到前台，
+    /// 这里负责结束挡路的对话框/阅读态，把光标放进正文；没有便签时先建一张。
+    fn focus_editor_from_summon(&mut self, ctx: &Context) {
+        // 版本冲突必须由用户明确选择，弹窗留在原地即可，不抢焦点。
+        if self.conflict.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            return;
+        }
+        if self.find_open {
+            self.close_find();
+        }
+        if self.trash_open {
+            self.close_trash();
+        }
+        if self.history_open {
+            self.close_history();
+        }
+        self.settings_open = false;
+        self.more_open = false;
+        self.rename = None;
+        self.read_mode = false;
+        if self.current_note().is_none() {
+            self.create("未命名便签", None);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.memory_mut(|m| m.request_focus(Id::new("editor_body")));
+        self.editor_focus = true;
+        self.summon_hold_started = Some(Instant::now());
+    }
+
+    /// 呼出后的“保持前台”窗口期内，如果用户用鼠标点了别的程序，
+    /// 说明他并不打算立刻写字，立即结束保持，别把窗口再抢回来。
+    fn release_hold_if_focus_lost(&mut self, ctx: &Context) {
+        let Some(started) = self.summon_hold_started else {
+            return;
+        };
+        if started.elapsed() < Duration::from_millis(300) {
+            return; // 刚呼出的一瞬间焦点可能还没落地，先不判断
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused {
+            return;
+        }
+        // 失去焦点的同时有真实鼠标动作 → 用户主动切走，尊重他的选择
+        let pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
+        if pointer_pressed || started.elapsed() > hotkey_hold_window() {
+            hotkey::release_focus_hold();
+            self.summon_hold_started = None;
         }
     }
 
@@ -3805,6 +3868,7 @@ impl App {
         let mut new_close: Option<bool> = None;
         let mut new_tear: Option<bool> = None;
         let mut new_auto: Option<bool> = None;
+        let mut new_hotkey: Option<bool> = None;
         let theme_idx = self.settings.theme;
         let cur_font = self.settings.font_size.min(FONT_SIZE_CHOICES.len() - 1);
         let cur_line = self.settings.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
@@ -3814,6 +3878,7 @@ impl App {
         let cur_close = self.settings.close_to_tray;
         let cur_tear = self.settings.paper_tear;
         let cur_auto = self.autostart;
+        let cur_hotkey = self.settings.quick_hotkey;
         let root_display = self.storage.root().display().to_string();
         let scroll_h = (screen.height() - 170.0).clamp(220.0, 640.0);
         egui::Window::new("设置")
@@ -3940,6 +4005,17 @@ impl App {
                         ui.add_space(6.0);
                         let v = toggle_row(
                             ui,
+                            "全局快捷键呼出 Ctrl+Shift+Space",
+                            "在哪都能一键把纸签叫到最前，光标直接落进正文；隐藏到托盘时同样有效",
+                            cur_hotkey,
+                            t,
+                        );
+                        if v != cur_hotkey {
+                            new_hotkey = Some(v);
+                        }
+                        ui.add_space(6.0);
+                        let v = toggle_row(
+                            ui,
                             "开机自动启动",
                             "登录 Windows 后自动打开纸签（只写入当前用户，不需要管理员权限）",
                             cur_auto,
@@ -3966,6 +4042,12 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("Ctrl+N 新建 · Ctrl+F 文内查找 · Ctrl+K 搜索笔记 · Ctrl+E 阅读/编辑 · Ctrl+S 立即保存")
+                                .size(10.0)
+                                .color(t.on_surface_variant),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("全局 Ctrl+Shift+Space 可在任何程序里把纸签叫到最前并直接写字")
                                 .size(10.0)
                                 .color(t.on_surface_variant),
                         );
@@ -4007,6 +4089,11 @@ impl App {
         }
         if let Some(v) = new_tear {
             self.change_settings(|s| s.paper_tear = v);
+        }
+        if let Some(v) = new_hotkey {
+            self.change_settings(|s| s.quick_hotkey = v);
+            hotkey::set_enabled(v);
+            self.notify(if v { "已开启全局快捷键" } else { "已关闭全局快捷键" });
         }
         if let Some(v) = new_auto {
             match autostart::set_enabled(v) {
@@ -4878,6 +4965,14 @@ impl eframe::App for App {
             }
         }
 
+        // 全局热键 / 托盘“快速记录”：把窗口提到前台（热键线程已完成，托盘线程已恢复）
+        // 并关掉挡在前面的对话框，光标直接落进正文，抬手就能写。
+        if hotkey::trigger_seq() != self.last_hotkey_seq || tray::take_quick_request() {
+            self.last_hotkey_seq = hotkey::trigger_seq();
+            self.focus_editor_from_summon(ctx);
+        }
+        self.release_hold_if_focus_lost(ctx);
+
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
             if modal_open {
@@ -5029,6 +5124,10 @@ impl eframe::App for App {
             let rem = 2200u64.saturating_sub(at.elapsed().as_millis() as u64).max(16);
             wait_ms = wait_ms.min(rem);
         }
+        // 保持前台期间要勤快一些，才能及时察觉用户切走并停止抢焦点
+        if self.summon_hold_started.is_some() {
+            wait_ms = wait_ms.min(120);
+        }
         ctx.request_repaint_after(Duration::from_millis(wait_ms));
     }
 
@@ -5054,8 +5153,11 @@ fn main() -> eframe::Result {
     let Some(_instance_guard) = single_instance::acquire(&instance_name) else {
         return Ok(());
     };
-    // 系统托盘：左键恢复窗口，右键菜单可打开 / 新建便签 / 退出（退出仍走保存拦截）
+    // 系统托盘：左键恢复窗口，右键菜单可打开 / 快速记录 / 新建便签 / 退出（退出仍走保存拦截）
     tray::spawn();
+    // 全局快捷键：Ctrl+Shift+Space 把主窗口叫到最前并聚焦正文（设置里可关闭）
+    let initial_settings = Storage::for_user().load_settings();
+    hotkey::spawn(initial_settings.quick_hotkey);
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
@@ -5729,5 +5831,52 @@ mod app_tests {
         assert!(!storage.load_settings().paper_tear, "switch persists");
         let reloaded = App::from_storage(&Context::default(), storage.clone());
         assert!(!reloaded.settings.paper_tear);
+    }
+
+    #[test]
+    fn summon_clears_dialogs_and_leaves_the_caret_ready() {
+        let vault = TempVault::new();
+        let (ctx, mut app, _storage) = app_with_vault(&vault);
+        // 呼出前先进入阅读态并开着设置，模拟“随手翻了下设置就去别的程序了”
+        app.read_mode = true;
+        app.settings_open = true;
+        app.more_open = true;
+
+        app.focus_editor_from_summon(&ctx);
+
+        assert!(!app.settings_open, "设置对话框会被关掉，不能挡住正文");
+        assert!(!app.more_open);
+        assert!(!app.read_mode, "回到编辑态才能马上写字");
+        assert!(app.editor_focus, "光标应落在正文上");
+        assert!(!app.current.is_empty(), "呼出后一定有可写的便签");
+    }
+
+    #[test]
+    fn summon_creates_a_note_when_the_folder_is_empty() {
+        let vault = TempVault::new();
+        let ctx = Context::default();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        let mut app = App::from_storage(&ctx, storage.clone());
+        assert!(app.current.is_empty(), "空目录启动时没有当前便签");
+
+        app.focus_editor_from_summon(&ctx);
+
+        assert!(!app.current.is_empty(), "呼出后直接有一张可写的便签");
+        assert!(storage.list_notes(&std::collections::HashMap::new()).iter().any(|n| n.path == app.current));
+        assert!(app.editor_focus);
+    }
+
+    #[test]
+    fn summon_does_not_steal_focus_from_a_conflict_dialog() {
+        let vault = TempVault::new();
+        let (ctx, mut app, _storage) = app_with_vault(&vault);
+        app.conflict = Some(Conflict { path: app.current.clone(), disk_content: Some(String::new()) });
+        app.editor_focus = false;
+
+        app.focus_editor_from_summon(&ctx);
+
+        assert!(app.conflict.is_some(), "冲突必须由用户明确选择，弹窗不能被关掉");
+        assert!(!app.editor_focus, "有冲突时不抢焦点，避免误改内容");
     }
 }
