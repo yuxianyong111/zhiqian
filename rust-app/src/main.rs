@@ -2669,6 +2669,135 @@ fn paint_pin(painter: &egui::Painter, center: Pos2, color: Color32, active: bool
     );
 }
 
+/// 齿轮（设置）：八个梯形齿 + 齿轮体 + 中心孔，细线描边。
+fn paint_gear(painter: &egui::Painter, center: Pos2, r: f32, color: Color32, width: f32) {
+    let stroke = Stroke::new(width, color);
+    let body = r * 0.72;          // 齿轮外圈半径
+    let tooth_out = r * 1.02;     // 齿顶半径
+    let teeth = 8;
+    let half_step = std::f32::consts::PI / teeth as f32;
+    let tooth_half = half_step * 0.34;   // 齿在一圈里占的角宽
+    let gap_half = half_step * 0.60;     // 齿根开口
+    let mut pts: Vec<Pos2> = Vec::with_capacity(teeth * 4);
+    for i in 0..teeth {
+        let a = std::f32::consts::TAU * i as f32 / teeth as f32;
+        let dir = |ang: f32, rad: f32| pos2(center.x + ang.cos() * rad, center.y + ang.sin() * rad);
+        pts.push(dir(a - gap_half, body));
+        pts.push(dir(a - tooth_half, tooth_out));
+        pts.push(dir(a + tooth_half, tooth_out));
+        pts.push(dir(a + gap_half, body));
+    }
+    let mut shape = pts.clone();
+    shape.push(pts[0]);
+    painter.add(egui::Shape::line(shape, stroke));
+    // 中心孔
+    painter.circle_stroke(center, body * 0.36, Stroke::new(width * 0.95, rgba(color, 200)));
+}
+
+/// 垃圾桶（回收站）：桶身 + 桶盖 + 两道线，空桶时不画内线。
+fn paint_trash_can(painter: &egui::Painter, center: Pos2, r: f32, color: Color32, width: f32, has_items: bool) {
+    let stroke = Stroke::new(width, color);
+    let w = r * 1.5;
+    let h = r * 1.9;
+    let top = center.y - h / 2.0;
+    let bottom = center.y + h / 2.0;
+    let left = center.x - w / 2.0;
+    let right = center.x + w / 2.0;
+    // 桶盖
+    painter.line_segment([pos2(left - 1.6, top), pos2(right + 1.6, top)], Stroke::new(width * 1.1, color));
+    // 盖子提手
+    let handle_half = w * 0.16;
+    painter.line_segment(
+        [pos2(center.x - handle_half, top - 2.6), pos2(center.x + handle_half, top - 2.6)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(center.x - handle_half, top - 2.6), pos2(center.x - handle_half, top)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(center.x + handle_half, top - 2.6), pos2(center.x + handle_half, top)],
+        stroke,
+    );
+    // 桶身（上宽下窄）
+    let foot = w * 0.30;
+    painter.line_segment([pos2(left, top), pos2(center.x - foot, bottom)], stroke);
+    painter.line_segment([pos2(right, top), pos2(center.x + foot, bottom)], stroke);
+    painter.line_segment([pos2(center.x - foot, bottom), pos2(center.x + foot, bottom)], stroke);
+    // 桶内竖线：有内容时画两道，视觉上「里面有东西」
+    if has_items {
+        for k in [-0.16_f32, 0.16] {
+            let x = center.x + w * k;
+            painter.line_segment(
+                [pos2(x, top + 3.2), pos2(x + (if k > 0.0 { -0.6 } else { 0.6 }), bottom - 2.4)],
+                Stroke::new(width * 0.8, rgba(color, 170)),
+            );
+        }
+    }
+}
+
+/// 底栏图标按钮：图标 + 可选文字，悬停出现浅色药丸底。
+fn bar_icon_button(
+    ui: &mut Ui,
+    icon: BarIcon,
+    label: Option<&str>,
+    t: &Theme,
+    color: Color32,
+    tip: &str,
+) -> bool {
+    let icon_w = 15.0;
+    let gap = if label.is_some() { 5.0 } else { 0.0 };
+    let text_w = label
+        .map(|l| ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(10.5), color).size().x)
+        .unwrap_or(0.0);
+    let size = Vec2::new(icon_w + gap + text_w + 14.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 40));
+    }
+    let cx = rect.left() + 7.0 + icon_w / 2.0;
+    let cy = rect.center().y;
+    let w = 1.25_f32;
+    match icon {
+        BarIcon::Gear => paint_gear(p, pos2(cx, cy), 6.6, color, w),
+        BarIcon::Trash(has) => paint_trash_can(p, pos2(cx, cy), 5.4, color, w, has),
+        BarIcon::Folder => {
+            let left = cx - 6.4;
+            let right = cx + 6.4;
+            let top = cy - 3.6;
+            let bottom = cy + 4.2;
+            let stroke = Stroke::new(w * 0.95, color);
+            // 后片（带折角）+ 前片，两段线画出一个打开的文件夹
+            p.line_segment([pos2(left, top + 1.2), pos2(left + 3.2, top)], stroke);
+            p.line_segment([pos2(left + 3.2, top), pos2(left + 4.2, top + 1.2)], stroke);
+            p.line_segment([pos2(left + 4.2, top + 1.2), pos2(right, top + 1.2)], stroke);
+            p.line_segment([pos2(left, top + 1.2), pos2(left, bottom)], stroke);
+            p.line_segment([pos2(left, bottom), pos2(right, bottom)], stroke);
+            p.line_segment([pos2(right, top + 1.2), pos2(right, bottom)], stroke);
+        }
+    }
+    if let Some(text) = label {
+        p.text(
+            pos2(rect.left() + 7.0 + icon_w + gap, cy),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(10.5),
+            color,
+        );
+    }
+    resp.clicked()
+}
+
+/// 底栏按钮用到的图标。
+#[derive(Clone, Copy)]
+enum BarIcon {
+    Gear,
+    Trash(bool),
+    Folder,
+}
+
 /// 编辑工具栏按钮：克制的文字按钮，悬停出现浅色药丸底。
 fn md_toolbar_button(ui: &mut Ui, label: &str, tip: &str, t: &Theme) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), t.on_surface_variant);
@@ -3004,9 +3133,10 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(if is_pinned { "取消星标" } else { "星标收藏（置顶显示）" });
                     if star_resp.hovered() {
-                        ui.painter().circle_filled(star_center, 10.5, rgba(t.on_bg, 16));
+                        ui.painter().circle_filled(star_center, 9.5, rgba(t.on_bg, 16));
                     }
-                    paint_star(ui.painter(), star_center, 6.6, is_pinned, star_resp.hovered(), t);
+                    // 星标收小到 5.6px，与底栏图标的视觉重量一致，不再抢标题的注意力
+                    paint_star(ui.painter(), star_center, 5.6, is_pinned, star_resp.hovered(), t);
                     if star_resp.clicked() {
                         action = Some(NoteAction::TogglePin(n.path.clone()));
                     }
@@ -3127,18 +3257,36 @@ impl App {
         let mut open_folder = false;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            open_settings = bar_button(ui, "设置", t, t.on_surface_variant);
-            let trash_label = if self.trash_count > 0 {
-                format!("回收站 {}", self.trash_count)
-            } else {
-                "回收站".to_string()
-            };
-            let trash_col = if self.trash_count > 0 { t.accent } else { t.on_surface_variant };
-            open_trash = bar_button(ui, &trash_label, t, trash_col);
+            open_settings = bar_icon_button(
+                ui,
+                BarIcon::Gear,
+                Some("设置"),
+                t,
+                t.on_surface_variant,
+                "设置（主题、排版、快捷键、数据位置）",
+            );
+            let has_trash = self.trash_count > 0;
+            let trash_label = if has_trash { format!("回收站 {}", self.trash_count) } else { "回收站".into() };
+            let trash_col = if has_trash { t.accent } else { t.on_surface_variant };
+            open_trash = bar_icon_button(
+                ui,
+                BarIcon::Trash(has_trash),
+                Some(&trash_label),
+                t,
+                trash_col,
+                "回收站：删除的便签会在这里保留 30 天",
+            );
             ui.label(RichText::new(format!("{} 张", self.notes.len())).size(10.0).color(t.date_text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                open_folder = bar_button(ui, "文件夹", t, t.on_surface_variant);
+                open_folder = bar_icon_button(
+                    ui,
+                    BarIcon::Folder,
+                    Some("文件夹"),
+                    t,
+                    t.on_surface_variant,
+                    "打开笔记文件夹",
+                );
             });
         });
         if open_folder {
@@ -4896,22 +5044,6 @@ fn modal_backdrop(ctx: &Context, t: &Theme) {
                 Color32::from_black_alpha(if t.is_dark { 160 } else { 96 }),
             );
         });
-}
-
-fn bar_button(ui: &mut Ui, label: &str, t: &Theme, color: Color32) -> bool {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(10.5), color);
-    let size = Vec2::new(galley.size().x + 14.0, 24.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), rgba(t.primary, 40));
-    }
-    ui.painter().galley(
-        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
-        galley,
-        color,
-    );
-    resp.clicked()
 }
 
 fn compact_icon_button(ui: &mut Ui, glyph: &str, t: &Theme, tip: &str) -> bool {
