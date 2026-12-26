@@ -4,6 +4,7 @@ mod assets;
 mod autostart;
 mod clock;
 mod diff;
+mod export;
 mod hotkey;
 mod markdown;
 mod single_instance;
@@ -21,6 +22,7 @@ use egui::{
 };
 use markdown::{Align as MdAlign, Block, BlockKind};
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -801,6 +803,35 @@ fn paint_paper(
     fold: bool,
     t: &Theme,
 ) {
+    // 列表卡片等没有逐行基线的场景：不画横线
+    let _ = lines;
+    paint_paper_ruled(painter, rect, color, noise, None, tape, fold, t)
+}
+
+/// 纸面横线的几何参数：逐行基线由编辑器上一帧的真实排版给出。
+#[derive(Clone, Copy, Debug)]
+struct Ruled<'a> {
+    /// 每一行文字基线所在的屏幕 y
+    ys: &'a [f32],
+}
+
+impl<'a> Ruled<'a> {
+    fn new(ys: &'a [f32]) -> Self {
+        Self { ys }
+    }
+}
+
+/// `ruled` 给出横线参数时，横线从正文首行开始、按行距重复，写到线上时才对得齐。
+fn paint_paper_ruled<'a>(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    noise: &TextureHandle,
+    ruled: Option<Ruled<'a>>,
+    tape: bool,
+    fold: bool,
+    t: &Theme,
+) {
     let tape = tape && !t.wood;
     let fold = fold && !t.wood;
     let sh = [
@@ -820,14 +851,36 @@ fn paint_paper(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(rect.width() / 128.0, rect.height() / 128.0)),
         Color32::from_white_alpha(if t.is_dark { 10 } else { 20 }),
     );
-    if lines {
-        let mut y = rect.top() + 152.0;
-        while y < rect.bottom() - 20.0 {
+    if let Some(r) = ruled {
+        // 逐行按真实基线画线，不再靠固定间距推算，避免累积错位
+        let mut last_gap = 0.0_f32;
+        let mut last_y = f32::NAN;
+        for y in r.ys.iter().copied() {
+            if y > rect.bottom() - 12.0 {
+                break;
+            }
+            if y < rect.top() + 4.0 {
+                continue;
+            }
+            if !last_y.is_nan() && y > last_y {
+                last_gap = y - last_y;
+            }
+            last_y = y;
             painter.line_segment(
                 [pos2(rect.left() + 40.0, y), pos2(rect.right() - 40.0, y)],
-                Stroke::new(1.0_f32, rgba(t.on_bg, 24)),
+                Stroke::new(1.0_f32, rgba(t.on_bg, 26)),
             );
-            y += 36.0;
+        }
+        // 正文只有几行时，信纸空白处继续按同样的行距铺满，纸面才完整
+        if !last_y.is_nan() && last_gap > 4.0 {
+            let mut y = last_y + last_gap;
+            while y < rect.bottom() - 12.0 {
+                painter.line_segment(
+                    [pos2(rect.left() + 40.0, y), pos2(rect.right() - 40.0, y)],
+                    Stroke::new(1.0_f32, rgba(t.on_bg, 26)),
+                );
+                y += last_gap;
+            }
         }
     }
     if tape {
@@ -1034,6 +1087,9 @@ fn rot_around(p: Pos2, c: Pos2, ang: f32) -> Pos2 {
 
 /// 撕纸动效时长（毫秒）。超过后真正把便签移入回收站。
 const TEAR_MS: u64 = 620;
+
+/// 设置面板左侧的分类（顺序即显示顺序）。
+const SETTINGS_TABS: [&str; 5] = ["外观主题", "显示与排版", "界面与托盘", "快捷键", "数据"];
 
 /// 正在播放的“撕掉便签”动效。`rect` 是触发瞬间该便签卡在屏幕上的位置。
 #[derive(Clone, Debug)]
@@ -1259,6 +1315,24 @@ struct App {
     last_hotkey_seq: u64,
     /// 热键呼出的时刻，用于决定何时停止“保持前台”
     summon_hold_started: Option<Instant>,
+    /// 上一帧正文首行的屏幕 y，供纸面横线对齐（纸面先于正文绘制）
+    body_top_hint: Option<f32>,
+    /// 上一帧每一行文字的基线（屏幕 y），纸面横线据此逐行绘制
+    rule_baselines: Vec<f32>,
+    /// 设置面板当前分类
+    settings_tab: usize,
+    /// 正在录制新的呼出快捷键
+    hotkey_recording: bool,
+    /// 录制过程中已按下的组合键（用于回显）
+    hotkey_pending: Option<hotkey::HotkeyCombo>,
+    /// 导出对话框是否打开
+    export_open: bool,
+    /// 导出格式
+    export_format: export::ExportFormat,
+    /// 导出范围：true = 全部便签，false = 当前便签
+    export_all: bool,
+    /// 导出失败时的提示
+    export_error: Option<String>,
 }
 
 /// 呼出后维持前台的时长，与 `hotkey::FOCUS_HOLD` 保持一致。
@@ -1276,6 +1350,47 @@ fn note_list_order(a: &Note, b: &Note, pins: &[String]) -> std::cmp::Ordering {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => b.updated_at.cmp(&a.updated_at).then_with(|| a.path.cmp(&b.path)),
     }
+}
+
+/// 搜索命中时，从正文里截取关键词周围的一小段，作为卡片上的“命中上下文”。
+/// 返回 (片段, 关键词在片段中的字节区间)，便于高亮。
+fn match_snippet(md: &str, kw: &str) -> Option<(String, (usize, usize))> {
+    if kw.is_empty() {
+        return None;
+    }
+    let lower = md.to_lowercase();
+    let pos = lower.find(kw)?;
+    // 以字符为单位向前后各展开一段，避免切在半个汉字上
+    let chars: Vec<char> = md.chars().collect();
+    let mut acc = 0usize;
+    let mut hit_char = 0usize;
+    for (i, c) in chars.iter().enumerate() {
+        if acc >= pos {
+            hit_char = i;
+            break;
+        }
+        acc += c.len_utf8();
+    }
+    let kw_chars = kw.chars().count().max(1);
+    let start = hit_char.saturating_sub(12);
+    let end = (hit_char + kw_chars + 24).min(chars.len());
+    let mut frag: String = chars[start..end].iter().collect();
+    // 去掉换行，压成一行更像摘要
+    frag = frag.replace('\n', " ").replace('\r', "");
+    let frag_trim = frag.trim_start();
+    let lead_trim = frag.len() - frag_trim.len();
+    let mut text = String::new();
+    if start > 0 {
+        text.push('…');
+    }
+    let prefix_len = text.len();
+    text.push_str(frag_trim);
+    if end < chars.len() {
+        text.push('…');
+    }
+    let hit_start = prefix_len + hit_char.saturating_sub(start) - lead_trim;
+    let hit_end = hit_start + kw.len();
+    Some((text, (hit_start, hit_end)))
 }
 
 fn excerpt_md(md: &str) -> String {
@@ -1393,6 +1508,15 @@ impl App {
             force_close: false,
             last_hotkey_seq: hotkey::trigger_seq(),
             summon_hold_started: None,
+            body_top_hint: None,
+            rule_baselines: Vec::new(),
+            settings_tab: 0,
+            hotkey_recording: false,
+            hotkey_pending: None,
+            export_open: false,
+            export_format: export::ExportFormat::Markdown,
+            export_all: false,
+            export_error: None,
         };
         // 无干扰截图/冒烟验证用：ZHIQIAN_TEST_VIEW=read|settings|trash|find|rename 启动时直接打开对应界面
         if let Ok(view) = std::env::var("ZHIQIAN_TEST_VIEW") {
@@ -1622,6 +1746,55 @@ impl App {
             hotkey::release_focus_hold();
             self.summon_hold_started = None;
         }
+    }
+
+    /// 从编辑器的 Galley 里取出每一行的文字基线（屏幕坐标），供下一帧画纸面横线。
+    /// 基线来自真实排版结果，换字号、改行距、首行 H1 压缩都能自动跟上。
+    fn collect_baselines(&mut self, galley: &Galley, origin: Pos2) {
+        if !self.settings.paper_lines {
+            self.rule_baselines.clear();
+            return;
+        }
+        self.rule_baselines.clear();
+        for placed in &galley.rows {
+            let row = &placed.row;
+            // 行内取第一个有字形的 glyph 作为该行基线；空行用行底估算
+            let baseline = row
+                .glyphs
+                .iter()
+                .find(|g| !g.chr.is_whitespace())
+                .map(|g| origin.y + placed.pos.y + g.pos.y)
+                .unwrap_or(origin.y + placed.pos.y + row.size.y);
+            self.rule_baselines.push(baseline);
+        }
+        // 基线是字形“坐”着的那条线，中文还有下伸笔画（如“写”“雨”的末笔），
+        // 真正贴着字底要再往下让出字号的 0.32 倍左右，否则横线会穿字。
+        let drop = self.settings.font_px() * 0.32;
+        for y in self.rule_baselines.iter_mut() {
+            *y += drop;
+        }
+        // 首行若是被压成 1px 行高的 H1（标题行），它的“基线”没意义，去掉
+        if let Some(first) = self.rule_baselines.first().copied() {
+            if self.rule_baselines.len() > 1 && self.rule_baselines[1] - first < drop + 2.0 {
+                self.rule_baselines.remove(0);
+            }
+        }
+    }
+
+    /// 应用用户录制的呼出快捷键：至少要带一个修饰键，然后立即重新注册。
+    fn apply_hotkey_combo(&mut self, combo: hotkey::HotkeyCombo) {
+        if combo.modifier_count() == 0 {
+            self.notify("请至少按住 Ctrl / Alt / Shift 之一，单键会干扰打字");
+            return;
+        }
+        if combo.vk == 0 {
+            self.notify("没有识别到主键，请重按一次");
+            return;
+        }
+        let text = combo.to_setting();
+        self.change_settings(|s| s.hotkey_combo = text.clone());
+        hotkey::set_combo(combo);
+        self.notify(format!("呼出快捷键已改为 {}", combo.label()));
     }
 
     fn save_now_explicit(&mut self) {
@@ -2809,7 +2982,8 @@ impl App {
                     } else {
                         let card_bg = if is_current { t.surface } else { rgba(t.bg, 200) };
                         if let Some(ref tex) = noise {
-                            paint_paper(ui.painter(), card_rect, card_bg, tex, false, true, true, t);
+                            // 列表卡只有 ~90px 高，画横线会和标题摘要打架，这里始终不画
+                            paint_paper(ui.painter(), card_rect, card_bg, tex, false, false, true, t);
                         }
                         if is_current {
                             ui.painter().rect_stroke(card_rect, CornerRadius::same(4), Stroke::new(1.4_f32, t.accent), StrokeKind::Inside);
@@ -2872,7 +3046,41 @@ impl App {
                     let title_max = if t.wood { 12 } else { 15 };
                     child.label(RichText::new(cut(&n.name, title_max)).font(kai(14.5)).color(t.on_bg));
                     child.add_space(2.0);
-                    child.label(RichText::new(cut(&excerpt_md(&n.content), 21)).size(10.0).color(t.on_surface_variant));
+                    // 搜索时显示关键词所在的上下文，并把关键词标成强调色
+                    let hit = if kw.is_empty() { None } else { match_snippet(&n.content, &kw) };
+                    match hit {
+                        Some((frag, (a, b))) => {
+                            let safe = |i: usize| frag.is_char_boundary(i);
+                            if safe(a) && safe(b) {
+                                let mut job = LayoutJob::default();
+                                let base = FontId::proportional(10.0);
+                                for (text, hl) in [
+                                    (&frag[..a], false),
+                                    (&frag[a..b], true),
+                                    (&frag[b..], false),
+                                ] {
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    job.append(
+                                        text,
+                                        0.0,
+                                        TextFormat {
+                                            font_id: base.clone(),
+                                            color: if hl { t.accent } else { t.on_surface_variant },
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                child.label(job);
+                            } else {
+                                child.label(RichText::new(cut(&frag, 26)).size(10.0).color(t.on_surface_variant));
+                            }
+                        }
+                        None => {
+                            child.label(RichText::new(cut(&excerpt_md(&n.content), 21)).size(10.0).color(t.on_surface_variant));
+                        }
+                    }
                     child.add_space(3.0);
                     child.horizontal(|c| {
                         let (done, total) = count_tasks(&n.content);
@@ -2959,8 +3167,14 @@ impl App {
         );
         let color = t.bg;
         let noise = self.noise.clone();
+        // 横线逐行取自上一帧的正文字形基线（换字号/行距会自动跟上）
+        let ruled = if self.settings.paper_lines && !self.rule_baselines.is_empty() {
+            Some(Ruled::new(&self.rule_baselines))
+        } else {
+            None
+        };
         if let Some(ref tex) = noise {
-            paint_paper(ui.painter(), paper, color, tex, false, true, true, t);
+            paint_paper_ruled(ui.painter(), paper, color, tex, ruled, false, true, t);
         }
         ui.painter().text(
             pos2(stage.left() + 20.0, 19.0),
@@ -3018,6 +3232,7 @@ impl App {
         let mut want_mode: Option<bool> = None;
         let mut action_history = false;
         let mut action_toggle_pin = false;
+        let mut action_export = false;
         let mut action_delete = false;
         let mut more_clicked = false;
         let mut more_rect: Option<Rect> = None;
@@ -3108,7 +3323,11 @@ impl App {
                                 ui.set_width(menu_w - 12.0);
                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                                 let pin_label = if pinned_now { "取消星标" } else { "星标收藏" };
-                                for (key, label) in [("history", "历史版本"), (if pinned_now { "unpin" } else { "pin" }, pin_label)] {
+                                for (key, label) in [
+                                    ("history", "历史版本"),
+                                    (if pinned_now { "unpin" } else { "pin" }, pin_label),
+                                    ("export", "导出…"),
+                                ] {
                                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(menu_w - 12.0, 30.0), Sense::click());
                                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if resp.hovered() {
@@ -3139,6 +3358,10 @@ impl App {
                         self.more_open = false;
                         action_history = true;
                     }
+                    Some("export") => {
+                        self.more_open = false;
+                        action_export = true;
+                    }
                     Some(_) => {
                         self.more_open = false;
                         action_toggle_pin = true;
@@ -3153,6 +3376,10 @@ impl App {
         if action_toggle_pin {
             let p = note.path.clone();
             self.toggle_pin(&p);
+        }
+        if action_export {
+            self.export_open = true;
+            self.export_error = None;
         }
         if action_delete {
             let now = Instant::now();
@@ -3211,6 +3438,8 @@ impl App {
             self.apply_format_action(ctx, editor_id, &stem, act);
         }
         let body_top = child.min_rect().bottom() + 6.0;
+        // 记下正文首行的实际位置，下一帧纸面横线据此对齐（本帧纸面已画完）
+        self.body_top_hint = Some(body_top);
         let body_rect = Rect::from_min_max(pos2(body_left, body_top), pos2(body_left + avail_w, content_rect.bottom()));
 
         // 粘贴网址 → 自动包成 Markdown 链接（有选区则用选中文字做标题，否则插入“链接文字”并选中它）
@@ -3332,6 +3561,9 @@ impl App {
             // 装饰层：待办方框 / 分隔线（标记字符本身透明占位，编辑器光标仍与源文本逐字对齐）
             let galley = output.galley.clone();
             let origin = output.galley_pos;
+            // 纸面横线用：记录每一行真实基线的屏幕 y（凭字号估算会错位，
+            // 尤其首行 H1 被压成 1px 行高时误差会逐行累积）
+            self.collect_baselines(&galley, origin);
             let mut line_start_char = 0usize;
             for (row, line) in content.split('\n').enumerate() {
                 let trimmed_end = line.trim_end_matches('\r');
@@ -3856,7 +4088,7 @@ impl App {
         let t = self.theme();
         modal_backdrop(ctx, t);
         let screen = ctx.screen_rect();
-        let win_w = 620.0_f32.min((screen.width() - 60.0).max(380.0));
+        let win_w = 760.0_f32.min((screen.width() - 60.0).max(480.0));
         let mut picked: Option<usize> = None;
         let mut close = false;
         let mut open_dir = false;
@@ -3869,6 +4101,12 @@ impl App {
         let mut new_tear: Option<bool> = None;
         let mut new_auto: Option<bool> = None;
         let mut new_hotkey: Option<bool> = None;
+        let mut new_lines: Option<bool> = None;
+        let mut new_combo: Option<hotkey::HotkeyCombo> = None;
+        let mut switch_tab: Option<usize> = None;
+        let mut start_record = false;
+        let mut stop_record = false;
+
         let theme_idx = self.settings.theme;
         let cur_font = self.settings.font_size.min(FONT_SIZE_CHOICES.len() - 1);
         let cur_line = self.settings.line_height.min(LINE_HEIGHT_CHOICES.len() - 1);
@@ -3879,8 +4117,16 @@ impl App {
         let cur_tear = self.settings.paper_tear;
         let cur_auto = self.autostart;
         let cur_hotkey = self.settings.quick_hotkey;
+        let cur_lines = self.settings.paper_lines;
+        let cur_combo = hotkey::HotkeyCombo::from_setting(&self.settings.hotkey_combo);
         let root_display = self.storage.root().display().to_string();
-        let scroll_h = (screen.height() - 170.0).clamp(220.0, 640.0);
+        let tab = self.settings_tab.min(SETTINGS_TABS.len() - 1);
+        let nav_w = 134.0;
+        let body_h = (screen.height() - 210.0).clamp(280.0, 540.0);
+        let right_w = (win_w - nav_w - 48.0).max(240.0);
+        let recording = self.hotkey_recording;
+        let pending_label = self.hotkey_pending.map(|c| c.label());
+
         egui::Window::new("设置")
             .order(Order::Foreground)
             .collapsible(false)
@@ -3888,176 +4134,250 @@ impl App {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(win_w)
             .show(ctx, |ui| {
-                ui.set_max_width(win_w - 16.0);
-                ScrollArea::vertical()
-                    .id_salt("settings_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("主题外观").size(11.0).color(t.date_text));
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, th) in THEMES.iter().enumerate() {
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(102.0, 80.0), Sense::click());
+                ui.horizontal_top(|ui| {
+                    // ---------- 左栏：分类导航 ----------
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(nav_w, body_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            for (i, name) in SETTINGS_TABS.iter().enumerate() {
+                                let is_cur = i == tab;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(nav_w - 10.0, 30.0), Sense::click());
                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let is_cur = i == theme_idx;
-                                let border = if is_cur {
-                                    Stroke::new(1.6_f32, th.accent)
-                                } else if resp.hovered() {
-                                    Stroke::new(1.0_f32, th.on_surface_variant)
-                                } else {
-                                    Stroke::new(1.0_f32, th.outline)
-                                };
                                 let p = ui.painter();
-                                p.rect_filled(rect, CornerRadius::same(7), th.bg);
-                                p.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
-                                // 迷你预览：一张纸、一行标题、一条正文和一个主色点
-                                let paper = rect.shrink(8.0);
-                                let header = Rect::from_min_size(pos2(paper.left(), paper.top()), Vec2::new(paper.width(), 24.0));
-                                p.rect_filled(header, CornerRadius::same(3), th.surface);
-                                p.circle_filled(pos2(paper.left() + 8.0, paper.top() + 8.0), 2.4, th.primary);
-                                p.line_segment(
-                                    [pos2(paper.left() + 15.0, paper.top() + 8.0), pos2(paper.left() + 42.0, paper.top() + 8.0)],
-                                    Stroke::new(2.2_f32, th.on_bg),
-                                );
-                                p.circle_filled(pos2(paper.left() + 5.0, paper.top() + 22.0), 2.4, th.accent);
-                                p.line_segment(
-                                    [pos2(paper.left() + 13.0, paper.top() + 22.0), pos2(paper.right() - 8.0, paper.top() + 22.0)],
-                                    Stroke::new(2.0_f32, rgba(th.on_surface_variant, 170)),
-                                );
-                                p.text(
-                                    pos2(rect.center().x, rect.bottom() - 14.0),
-                                    Align2::CENTER_CENTER,
-                                    th.name,
-                                    FontId::proportional(10.5),
-                                    th.on_surface,
-                                );
                                 if is_cur {
-                                    p.circle_filled(pos2(rect.right() - 11.0, rect.top() + 11.0), 5.2, th.accent);
+                                    p.rect_filled(rect, CornerRadius::same(6), rgba(t.accent, 30));
+                                    p.rect_filled(
+                                        Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                                        CornerRadius::same(2),
+                                        t.accent,
+                                    );
+                                } else if resp.hovered() {
+                                    p.rect_filled(rect, CornerRadius::same(6), rgba(t.on_surface, 14));
                                 }
+                                p.text(
+                                    pos2(rect.left() + 14.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    *name,
+                                    FontId::proportional(12.0),
+                                    if is_cur { t.on_bg } else { t.on_surface_variant },
+                                );
                                 if resp.clicked() {
-                                    picked = Some(i);
+                                    switch_tab = Some(i);
                                 }
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                             }
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("选中的主题会立即应用并记住，所有便签共用同一主题。").size(10.0).color(t.date_text));
+                        },
+                    );
 
-                        ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("显示与排版").size(11.0).color(t.date_text));
-                        ui.add_space(6.0);
-                        if let Some(i) = choice_row(ui, "正文字号", &TIER_LABELS, cur_font, t) {
-                            new_font = Some(i);
-                        }
-                        ui.add_space(4.0);
-                        if let Some(i) = choice_row(ui, "行距", &LINE_LABELS, cur_line, t) {
-                            new_line = Some(i);
-                        }
-                        ui.add_space(4.0);
-                        if let Some(i) = choice_row(ui, "编辑区宽度", &WIDTH_LABELS, cur_width, t) {
-                            new_width = Some(i);
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "当前正文 {:.1}px · 行距 {:.2} 倍 · {}",
-                                FONT_SIZE_CHOICES[cur_font],
-                                LINE_HEIGHT_CHOICES[cur_line],
-                                if CONTENT_WIDTH_CHOICES[cur_width].is_some() { "正文居中留白" } else { "正文铺满纸面" }
-                            ))
-                            .size(9.5)
-                            .color(t.date_text),
-                        );
+                    ui.add_space(10.0);
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [pos2(sep.left(), sep.top()), pos2(sep.left(), sep.top() + body_h)],
+                        Stroke::new(1.0_f32, rgba(t.outline, 90)),
+                    );
+                    ui.add_space(12.0);
 
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("界面与托盘").size(11.0).color(t.date_text));
-                        ui.add_space(6.0);
-                        let v = toggle_row(ui, "底栏显示快捷键提示", "关闭后底栏只保留必要状态，界面更安静", cur_shortcuts, t);
-                        if v != cur_shortcuts {
-                            new_shortcuts = Some(v);
-                        }
-                        ui.add_space(6.0);
-                        let v = toggle_row(ui, "最小化时隐藏到系统托盘", "点最小化后收进托盘，点击托盘图标恢复", cur_min, t);
-                        if v != cur_min {
-                            new_min = Some(v);
-                        }
-                        ui.add_space(6.0);
-                        let v = toggle_row(ui, "关闭窗口时最小化到托盘", "点关闭只隐藏到托盘；从托盘菜单“退出纸签”才真正退出", cur_close, t);
-                        if v != cur_close {
-                            new_close = Some(v);
-                        }
-                        ui.add_space(6.0);
-                        let v = toggle_row(
-                            ui,
-                            "删除时播放撕纸动效",
-                            "便签卡被撕下后落入回收站（约 0.6 秒）；关闭后点删除立即移除",
-                            cur_tear,
-                            t,
-                        );
-                        if v != cur_tear {
-                            new_tear = Some(v);
-                        }
-                        ui.add_space(6.0);
-                        let v = toggle_row(
-                            ui,
-                            "全局快捷键呼出 Ctrl+Shift+Space",
-                            "在哪都能一键把纸签叫到最前，光标直接落进正文；隐藏到托盘时同样有效",
-                            cur_hotkey,
-                            t,
-                        );
-                        if v != cur_hotkey {
-                            new_hotkey = Some(v);
-                        }
-                        ui.add_space(6.0);
-                        let v = toggle_row(
-                            ui,
-                            "开机自动启动",
-                            "登录 Windows 后自动打开纸签（只写入当前用户，不需要管理员权限）",
-                            cur_auto,
-                            t,
-                        );
-                        if v != cur_auto {
-                            new_auto = Some(v);
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("数据位置").size(11.0).color(t.date_text));
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&root_display).size(11.0).color(t.on_bg));
-                        ui.add_space(6.0);
-                        if ghost_button(ui, "打开笔记文件夹", t, false) {
-                            open_dir = true;
-                        }
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("快捷操作").size(11.0).color(t.date_text));
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Ctrl+N 新建 · Ctrl+F 文内查找 · Ctrl+K 搜索笔记 · Ctrl+E 阅读/编辑 · Ctrl+S 立即保存")
-                                .size(10.0)
-                                .color(t.on_surface_variant),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("全局 Ctrl+Shift+Space 可在任何程序里把纸签叫到最前并直接写字")
-                                .size(10.0)
-                                .color(t.on_surface_variant),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("列表右键可重命名或删除；列表回车自动续写列表；粘贴网址自动包成 Markdown 链接")
-                                .size(10.0)
-                                .color(t.date_text),
-                        );
-                    });
+                    // ---------- 右栏：当前分类 ----------
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, body_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("settings_body")
+                                .max_height(body_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(right_w - 8.0);
+                                    if tab == 0 {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (i, th) in THEMES.iter().enumerate() {
+                                                theme_card(ui, i, th, theme_idx, &mut picked);
+                                                ui.add_space(4.0);
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("选中的主题会立即应用并记住，所有便签共用同一主题。")
+                                                .size(10.0)
+                                                .color(t.date_text),
+                                        );
+                                    } else if tab == 1 {
+                                        if let Some(i) = choice_row(ui, "正文字号", &TIER_LABELS, cur_font, t) {
+                                            new_font = Some(i);
+                                        }
+                                        ui.add_space(6.0);
+                                        if let Some(i) = choice_row(ui, "行距", &LINE_LABELS, cur_line, t) {
+                                            new_line = Some(i);
+                                        }
+                                        ui.add_space(6.0);
+                                        if let Some(i) = choice_row(ui, "编辑区宽度", &WIDTH_LABELS, cur_width, t) {
+                                            new_width = Some(i);
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+                                        let v = toggle_row(
+                                            ui,
+                                            "纸面显示横线",
+                                            "像信纸一样在正文下方画淡横线，写字时更好对齐",
+                                            cur_lines,
+                                            t,
+                                        );
+                                        if v != cur_lines {
+                                            new_lines = Some(v);
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "当前正文 {:.1}px · 行距 {:.2} 倍 · {}",
+                                                FONT_SIZE_CHOICES[cur_font],
+                                                LINE_HEIGHT_CHOICES[cur_line],
+                                                if CONTENT_WIDTH_CHOICES[cur_width].is_some() {
+                                                    "正文居中留白"
+                                                } else {
+                                                    "正文铺满纸面"
+                                                }
+                                            ))
+                                            .size(9.5)
+                                            .color(t.date_text),
+                                        );
+                                    } else if tab == 2 {
+                                        let v = toggle_row(ui, "底栏显示快捷键提示", "关闭后底栏只保留必要状态，界面更安静", cur_shortcuts, t);
+                                        if v != cur_shortcuts {
+                                            new_shortcuts = Some(v);
+                                        }
+                                        ui.add_space(6.0);
+                                        let v = toggle_row(ui, "删除时播放撕纸动效", "便签卡被撕下后落入回收站（约 0.6 秒）；关闭后点删除立即移除", cur_tear, t);
+                                        if v != cur_tear {
+                                            new_tear = Some(v);
+                                        }
+                                        ui.add_space(6.0);
+                                        let v = toggle_row(ui, "最小化时隐藏到系统托盘", "点最小化后收进托盘，点击托盘图标恢复", cur_min, t);
+                                        if v != cur_min {
+                                            new_min = Some(v);
+                                        }
+                                        ui.add_space(6.0);
+                                        let v = toggle_row(ui, "关闭窗口时最小化到托盘", "点关闭只隐藏到托盘；从托盘菜单“退出纸签”才真正退出", cur_close, t);
+                                        if v != cur_close {
+                                            new_close = Some(v);
+                                        }
+                                        ui.add_space(6.0);
+                                        let v = toggle_row(
+                                            ui,
+                                            "开机自动启动",
+                                            "登录 Windows 后自动打开纸签（只写入当前用户，不需要管理员权限）",
+                                            cur_auto,
+                                            t,
+                                        );
+                                        if v != cur_auto {
+                                            new_auto = Some(v);
+                                        }
+                                    } else if tab == 3 {
+                                        let v = toggle_row(
+                                            ui,
+                                            "启用全局快捷键",
+                                            "在哪都能一键把纸签叫到最前，光标直接落进正文；隐藏到托盘时同样有效",
+                                            cur_hotkey,
+                                            t,
+                                        );
+                                        if v != cur_hotkey {
+                                            new_hotkey = Some(v);
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new("呼出快捷键").size(11.0).color(t.date_text));
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let shown = if recording {
+                                                pending_label.clone().unwrap_or_else(|| "请按下组合键…".into())
+                                            } else {
+                                                cur_combo.label()
+                                            };
+                                            let (rect, resp) =
+                                                ui.allocate_exact_size(Vec2::new(200.0, 32.0), Sense::click());
+                                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            let p = ui.painter();
+                                            p.rect_filled(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                if recording { rgba(t.accent, 38) } else { rgba(t.on_surface, 12) },
+                                            );
+                                            p.rect_stroke(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                Stroke::new(
+                                                    if recording { 1.6_f32 } else { 1.0_f32 },
+                                                    if recording { t.accent } else { rgba(t.outline, 120) },
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                            p.text(
+                                                rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                shown,
+                                                FontId::proportional(13.0),
+                                                if recording { t.accent } else { t.on_bg },
+                                            );
+                                            if resp.clicked() {
+                                                start_record = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            if recording {
+                                                if ghost_button(ui, "取消", t, false) {
+                                                    stop_record = true;
+                                                }
+                                            } else if ghost_button(ui, "恢复默认", t, false) {
+                                                new_combo = Some(hotkey::DEFAULT_COMBO);
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        if recording {
+                                            ui.label(
+                                                RichText::new("直接按下组合键；至少要带 Ctrl / Alt / Shift 之一（单键会干扰打字），Esc 取消。")
+                                                    .size(9.5)
+                                                    .color(t.accent),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("建议用 Ctrl / Alt + 字母或 F 键，避免和常用软件撞车；改完立即生效。")
+                                                    .size(9.5)
+                                                    .color(t.date_text),
+                                            );
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new("其他快捷键").size(11.0).color(t.date_text));
+                                        ui.add_space(4.0);
+                                        for line in [
+                                            "Ctrl+N 新建便签　Ctrl+F 文内查找　Ctrl+K 搜索笔记",
+                                            "Ctrl+E 阅读/编辑切换　Ctrl+S 立即保存",
+                                            "列表回车自动续写；粘贴网址自动包成 Markdown 链接",
+                                        ] {
+                                            ui.label(RichText::new(line).size(10.0).color(t.on_surface_variant));
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("笔记目录").size(11.0).color(t.date_text));
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(&root_display).size(11.0).color(t.on_bg));
+                                        ui.add_space(6.0);
+                                        if ghost_button(ui, "打开笔记文件夹", t, false) {
+                                            open_dir = true;
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("每条便签都是这个目录里的一个 .md 文件，没有私有数据库；换电脑时拷走整个目录即可。")
+                                                .size(10.0)
+                                                .color(t.date_text),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "完成", t) {
@@ -4066,6 +4386,33 @@ impl App {
                     ui.label(RichText::new("Esc 也可关闭 · 修改会立即生效并记住").size(9.5).color(t.date_text));
                 });
             });
+
+        // 录制态：捕获组合键（Esc 结束录制）
+        if recording {
+            let cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+            if cancel {
+                stop_record = true;
+            } else if let Some(c) = capture_combo(ctx) {
+                self.hotkey_pending = Some(c);
+                self.hotkey_recording = false;
+                new_combo = Some(c);
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+
+        if let Some(i) = switch_tab {
+            self.settings_tab = i;
+        }
+        if start_record {
+            self.hotkey_recording = true;
+            self.hotkey_pending = None;
+        }
+        if stop_record {
+            self.hotkey_recording = false;
+            self.hotkey_pending = None;
+        }
         if let Some(i) = picked {
             self.set_theme(i);
         }
@@ -4095,12 +4442,18 @@ impl App {
             hotkey::set_enabled(v);
             self.notify(if v { "已开启全局快捷键" } else { "已关闭全局快捷键" });
         }
+        if let Some(v) = new_lines {
+            self.change_settings(|s| s.paper_lines = v);
+            self.notify(if v { "已开启纸面横线" } else { "已关闭纸面横线" });
+        }
+        if let Some(c) = new_combo {
+            self.apply_hotkey_combo(c);
+        }
         if let Some(v) = new_auto {
             match autostart::set_enabled(v) {
                 Ok(()) => self.notify(if v { "已开启开机自启" } else { "已关闭开机自启" }),
                 Err(e) => self.notify(format!("设置开机自启失败：{}", cut(&e, 26))),
             }
-            // 以注册表实际结果为准，失败时开关不会假装已打开
             self.autostart = autostart::is_enabled();
         }
         if open_dir {
@@ -4108,7 +4461,158 @@ impl App {
         }
         if close {
             self.settings_open = false;
+            self.hotkey_recording = false;
+            self.hotkey_pending = None;
         }
+    }
+
+    /// 导出对话框：选格式（Markdown / 网页）与范围（当前 / 全部），导出到笔记目录旁的
+    /// `纸签导出` 文件夹并打开它——不弹系统文件对话框，少一步操作。
+    fn render_export(&mut self, ctx: &Context) {
+        if !self.export_open {
+            return;
+        }
+        let t = self.theme();
+        modal_backdrop(ctx, t);
+        let mut close = false;
+        let mut do_export = false;
+        let mut open_dir_after: Option<PathBuf> = None;
+        let cur_stem = display_title(&self.content, &stem_of(&self.current));
+        let count = self.notes.len();
+        let format = self.export_format;
+        let all = self.export_all;
+        let err = self.export_error.clone();
+        egui::Window::new("导出")
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                ui.label(RichText::new("格式").size(11.0).color(t.date_text));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for f in [export::ExportFormat::Markdown, export::ExportFormat::Html] {
+                        let sel = f == format;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(180.0, 34.0), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let p = ui.painter();
+                        p.rect_filled(
+                            rect,
+                            CornerRadius::same(7),
+                            if sel { rgba(t.primary, if t.is_dark { 70 } else { 46 }) } else { rgba(t.on_surface, 12) },
+                        );
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(7),
+                            Stroke::new(if sel { 1.4_f32 } else { 1.0_f32 }, if sel { t.accent } else { rgba(t.outline, 110) }),
+                            StrokeKind::Inside,
+                        );
+                        p.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            f.label(),
+                            FontId::proportional(11.5),
+                            if sel { t.accent } else { t.on_surface_variant },
+                        );
+                        if resp.clicked() {
+                            self.export_format = f;
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(match format {
+                        export::ExportFormat::Markdown => "原样导出 .md，保留全部 Markdown 标记，方便带到别处继续编辑。",
+                        export::ExportFormat::Html => "带排版的单文件网页，双击即可在浏览器打开、直接发给别人。",
+                    })
+                    .size(9.5)
+                    .color(t.date_text),
+                );
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("范围").size(11.0).color(t.date_text));
+                ui.add_space(6.0);
+                let v = toggle_row(
+                    ui,
+                    "导出全部便签",
+                    &format!("关闭时只导出当前这张（{}）；开启后目录里 {} 张会各导出一个文件", cut(&cur_stem, 14), count),
+                    all,
+                    t,
+                );
+                if v != all {
+                    self.export_all = v;
+                }
+                ui.add_space(10.0);
+                if let Some(e) = &err {
+                    ui.label(RichText::new(cut(e, 60)).size(10.0).color(Color32::from_rgb(190, 84, 74)));
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "开始导出", t) {
+                        do_export = true;
+                    }
+                    if ghost_button(ui, "取消", t, false) {
+                        close = true;
+                    }
+                    ui.label(RichText::new("导出不会改动原笔记").size(9.5).color(t.date_text));
+                });
+            });
+
+        if do_export {
+            match self.perform_export() {
+                Ok(dir) => {
+                    self.export_open = false;
+                    self.export_error = None;
+                    self.notify(format!("已导出到 {}", cut(&dir.display().to_string(), 34)));
+                    open_dir_after = Some(dir);
+                }
+                Err(e) => {
+                    self.export_error = Some(format!("导出失败：{}", e));
+                }
+            }
+        }
+        if let Some(dir) = open_dir_after {
+            let _ = Command::new("explorer").arg(dir).spawn();
+        }
+        if close {
+            self.export_open = false;
+            self.export_error = None;
+        }
+    }
+
+    /// 真正执行导出，返回导出所在的目录。
+    fn perform_export(&mut self) -> Result<PathBuf, String> {
+        let dir = self.storage.root().join("纸签导出");
+        let format = self.export_format;
+        if self.export_all {
+            let mut done = 0usize;
+            for note in self.notes.clone() {
+                let mut content = note.content.clone();
+                if note.path == self.current {
+                    content = self.content.clone();
+                }
+                let stem = display_title(&content, &stem_of(&note.path));
+                export::export_one(&dir, &stem, &content, format).map_err(|e| e.to_string())?;
+                done += 1;
+            }
+            if done == 0 {
+                return Err("还没有便签可导出".into());
+            }
+        } else {
+            if self.current.is_empty() {
+                return Err("当前没有打开便签".into());
+            }
+            // 先把未保存的修改落盘，导出的一定是眼前所见
+            let _ = self.flush_current();
+            let stem = display_title(&self.content, &stem_of(&self.current));
+            export::export_one(&dir, &stem, &self.content, format).map_err(|e| e.to_string())?;
+        }
+        Ok(dir)
     }
 
     fn render_trash(&mut self, ctx: &Context) {
@@ -4529,6 +5033,145 @@ fn choice_row(ui: &mut Ui, label: &str, options: &[&str], current: usize, t: &Th
         }
     });
     picked
+}
+
+/// 设置 →「外观主题」里的一张主题预览卡（纸面缩略 + 名称 + 选中标记）。
+fn theme_card(ui: &mut Ui, i: usize, th: &Theme, current: usize, picked: &mut Option<usize>) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(102.0, 80.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let is_cur = i == current;
+    let border = if is_cur {
+        Stroke::new(1.6_f32, th.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, th.on_surface_variant)
+    } else {
+        Stroke::new(1.0_f32, th.outline)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), th.bg);
+    p.rect_stroke(rect, CornerRadius::same(7), border, StrokeKind::Inside);
+    let paper = rect.shrink(8.0);
+    let header = Rect::from_min_size(pos2(paper.left(), paper.top()), Vec2::new(paper.width(), 24.0));
+    p.rect_filled(header, CornerRadius::same(3), th.surface);
+    p.circle_filled(pos2(paper.left() + 8.0, paper.top() + 8.0), 2.4, th.primary);
+    p.line_segment(
+        [pos2(paper.left() + 15.0, paper.top() + 8.0), pos2(paper.left() + 42.0, paper.top() + 8.0)],
+        Stroke::new(2.2_f32, th.on_bg),
+    );
+    p.circle_filled(pos2(paper.left() + 5.0, paper.top() + 22.0), 2.4, th.accent);
+    p.line_segment(
+        [pos2(paper.left() + 13.0, paper.top() + 22.0), pos2(paper.right() - 8.0, paper.top() + 22.0)],
+        Stroke::new(2.0_f32, rgba(th.on_surface_variant, 170)),
+    );
+    p.text(
+        pos2(rect.center().x, rect.bottom() - 14.0),
+        Align2::CENTER_CENTER,
+        th.name,
+        FontId::proportional(10.5),
+        th.on_surface,
+    );
+    if is_cur {
+        p.circle_filled(pos2(rect.right() - 11.0, rect.top() + 11.0), 5.2, th.accent);
+    }
+    if resp.clicked() {
+        *picked = Some(i);
+    }
+}
+
+/// 从本帧的键盘事件里读出一个完整组合键（修饰键 + 一个主键）。
+/// 只有修饰键的按键先忽略；Esc 取消录制。
+fn capture_combo(ctx: &Context) -> Option<hotkey::HotkeyCombo> {
+    let mut out = None;
+    let mut cancel = false;
+    ctx.input(|i| {
+        if i.key_pressed(Key::Escape) {
+            cancel = true;
+            return;
+        }
+        let m = i.modifiers;
+        for ev in &i.events {
+            if let Event::Key { key, pressed: true, .. } = ev {
+                if let Some(vk) = egui_key_to_vk(*key) {
+                    out = Some(hotkey::HotkeyCombo { ctrl: m.ctrl, shift: m.shift, alt: m.alt, vk });
+                }
+            }
+        }
+    });
+    if cancel {
+        return None;
+    }
+    out
+}
+
+/// egui 的按键 → Win32 虚拟键码（够设置界面用即可）。
+fn egui_key_to_vk(key: Key) -> Option<u32> {
+    use Key::*;
+    let vk = match key {
+        Space => 0x20,
+        Enter => 0x0D,
+        Tab => 0x09,
+        Backspace => 0x08,
+        Insert => 0x2D,
+        Delete => 0x2E,
+        Home => 0x24,
+        End => 0x23,
+        PageUp => 0x21,
+        PageDown => 0x22,
+        ArrowLeft => 0x25,
+        ArrowUp => 0x26,
+        ArrowRight => 0x27,
+        ArrowDown => 0x28,
+        Num0 => 0x30,
+        Num1 => 0x31,
+        Num2 => 0x32,
+        Num3 => 0x33,
+        Num4 => 0x34,
+        Num5 => 0x35,
+        Num6 => 0x36,
+        Num7 => 0x37,
+        Num8 => 0x38,
+        Num9 => 0x39,
+        A => 0x41,
+        B => 0x42,
+        C => 0x43,
+        D => 0x44,
+        E => 0x45,
+        F => 0x46,
+        G => 0x47,
+        H => 0x48,
+        I => 0x49,
+        J => 0x4A,
+        K => 0x4B,
+        L => 0x4C,
+        M => 0x4D,
+        N => 0x4E,
+        O => 0x4F,
+        P => 0x50,
+        Q => 0x51,
+        R => 0x52,
+        S => 0x53,
+        T => 0x54,
+        U => 0x55,
+        V => 0x56,
+        W => 0x57,
+        X => 0x58,
+        Y => 0x59,
+        Z => 0x5A,
+        F1 => 0x70,
+        F2 => 0x71,
+        F3 => 0x72,
+        F4 => 0x73,
+        F5 => 0x74,
+        F6 => 0x75,
+        F7 => 0x76,
+        F8 => 0x77,
+        F9 => 0x78,
+        F10 => 0x79,
+        F11 => 0x7A,
+        F12 => 0x7B,
+        _ => return None,
+    };
+    Some(vk)
 }
 
 /// Enter inserted one newline at `cursor_char`; if it was pressed on a list
@@ -5076,6 +5719,7 @@ impl eframe::App for App {
         self.render_find(ctx);
         self.render_conflict(ctx);
         self.render_settings(ctx);
+        self.render_export(ctx);
         self.render_trash(ctx);
         self.render_rename(ctx);
         self.render_history(ctx);
@@ -5157,7 +5801,10 @@ fn main() -> eframe::Result {
     tray::spawn();
     // 全局快捷键：Ctrl+Shift+Space 把主窗口叫到最前并聚焦正文（设置里可关闭）
     let initial_settings = Storage::for_user().load_settings();
-    hotkey::spawn(initial_settings.quick_hotkey);
+    hotkey::spawn(
+        initial_settings.quick_hotkey,
+        hotkey::HotkeyCombo::from_setting(&initial_settings.hotkey_combo),
+    );
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()

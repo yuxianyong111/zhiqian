@@ -137,6 +137,10 @@ pub struct Settings {
     pub paper_tear: bool,
     /// `Ctrl+Shift+Space` summons the main window from anywhere (v0.4.0).
     pub quick_hotkey: bool,
+    /// 纸面横线：像信纸一样在正文下画淡横线（v0.4.1）。
+    pub paper_lines: bool,
+    /// 呼出纸签的全局快捷键写法，如 `Ctrl+Shift+Space`（v0.5.0 起可自定义）。
+    pub hotkey_combo: String,
 }
 
 impl Default for Settings {
@@ -151,6 +155,8 @@ impl Default for Settings {
             close_to_tray: false,
             paper_tear: true,
             quick_hotkey: true,
+            paper_lines: false,
+            hotkey_combo: String::from("Ctrl+Shift+Space"),
         }
     }
 }
@@ -1121,11 +1127,12 @@ mod tests {
         assert!(!defaults.minimize_to_tray && !defaults.close_to_tray);
         assert!(defaults.paper_tear, "撕纸动效默认开启");
         assert!(defaults.quick_hotkey, "全局快捷键默认开启");
+        assert!(!defaults.paper_lines, "纸面横线默认关闭，保持纸面干净");
         assert_eq!(defaults.font_px(), 16.0);
         assert_eq!(defaults.line_mul(), 1.95);
         assert_eq!(defaults.content_max_width(), Some(720.0));
 
-        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true, paper_tear: false, quick_hotkey: false };
+        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true, paper_tear: false, quick_hotkey: false, paper_lines: true, hotkey_combo: String::from("Ctrl+Alt+Z") };
         storage.save_settings(&changed).unwrap();
         assert_eq!(storage.load_settings(), changed);
 
@@ -1137,6 +1144,7 @@ mod tests {
         assert!(migrated.show_shortcuts);
         assert!(migrated.paper_tear, "旧版 settings.json 没有该字段时默认开启");
         assert!(migrated.quick_hotkey, "旧版 settings.json 没有该字段时默认开启");
+        assert!(!migrated.paper_lines, "旧配置没有横线字段时默认关闭");
 
         // Out-of-range tiers from a hand-edited file are clamped, not trusted.
         fs::write(storage.settings_file(), br#"{"theme": 99, "font_size": 7, "line_height": 9, "content_width": 5}"#).unwrap();
