@@ -8,6 +8,10 @@
 /.build/
 /.workbuddy/
 
+# Editor/screenshot sidecar files
+*.miora
+*.bmp
+
 # Release artifacts (built locally by build-release.ps1 / build-installer.ps1)
 /纸签.exe
 /纸签安装包.exe
