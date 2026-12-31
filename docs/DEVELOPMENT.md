@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File "$base\app\uninstall.ps1" -Force
 4. `powershell -ExecutionPolicy Bypass -File rust-app\build-release.ps1 -Test -Install`
 5. `powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1 -SkipBuild`
 6. 按第 5、6 节做冒烟验证；确认根目录 `纸签.exe` 与 `纸签安装包.exe` 时间戳为本次构建。
-7. 提交并打标签：`git tag v0.2.0`、`git push origin main --tags`。推送标签后 GitHub Actions 的
+7. 提交并打标签：`git tag v0.7.0`、`git push origin main --tags`。推送标签后 GitHub Actions 的
    Release 工作流会自动测试、构建并上传 `纸签.exe` 与 `纸签安装包.exe` 到 Releases。
 8. 如需手工上传到 Gitee / 其他平台：直接把两个产物作为 Release 附件，源码仓库保持不含二进制。
 
