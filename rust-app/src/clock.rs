@@ -108,6 +108,61 @@ pub fn local_date_string() -> String {
     format!("{:04}-{:02}-{:02}", now.year, now.month, now.day)
 }
 
+/// Validate and format a Gregorian calendar date as `YYYY-MM-DD`.
+pub fn date_key(year: i32, month: u32, day: u32) -> Option<String> {
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let days = days_from_civil(year as i64, month, day);
+    (civil_from_days(days) == (year, month, day)).then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Parse a strict `YYYY-MM-DD` key. Invalid calendar dates (for example
+/// `2026-02-30`) are rejected instead of silently rolling into the next month.
+pub fn parse_date_key(key: &str) -> Option<(i32, u32, u32)> {
+    let bytes = key.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year = key[..4].parse::<i32>().ok()?;
+    let month = key[5..7].parse::<u32>().ok()?;
+    let day = key[8..].parse::<u32>().ok()?;
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let (y, m, d) = civil_from_days(days_from_civil(year as i64, month, day));
+    ((y, m, d) == (year, month, day)).then_some((year, month, day))
+}
+
+/// Shift a date key by whole days, used by the workbench's previous/next-day
+/// browsing. Returns `None` for malformed input or dates outside 0001..=9999.
+pub fn add_days_to_key(key: &str, delta: i64) -> Option<String> {
+    let (year, month, day) = parse_date_key(key)?;
+    let days = days_from_civil(year as i64, month, day).checked_add(delta)?;
+    let (y, m, d) = civil_from_days(days);
+    date_key(y, m, d)
+}
+
+/// "2026年12月28日" for the workbench heading.
+pub fn pretty_date(key: &str) -> Option<String> {
+    let (year, month, day) = parse_date_key(key)?;
+    Some(format!("{year}年{month}月{day}日"))
+}
+
+/// Chinese weekday name for a validated date key.
+pub fn weekday_cn(key: &str) -> Option<&'static str> {
+    let (year, month, day) = parse_date_key(key)?;
+    let days = days_from_civil(year as i64, month, day);
+    let index = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday.
+    ["周日", "周一", "周二", "周三", "周四", "周五", "周六"].get(index).copied()
+}
+
 /// Sortable timestamp prefix used in snapshot and trash names:
 /// `YYYYMMDD-HHMMSS-mmm`.
 pub fn stamp_now() -> String {
@@ -265,5 +320,27 @@ mod tests {
         assert!((1..=12).contains(&now.month));
         assert!((1..=31).contains(&now.day));
         assert!(now.hour < 24 && now.minute < 60 && now.second < 60);
+    }
+
+    #[test]
+    fn date_keys_validate_leap_years_and_cross_month_boundaries() {
+        assert_eq!(date_key(2026, 12, 28).as_deref(), Some("2026-12-28"));
+        assert_eq!(parse_date_key("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_date_key("2026-02-29"), None, "2026 is not a leap year");
+        assert_eq!(parse_date_key("2026-02-30"), None);
+        assert_eq!(parse_date_key("2026-13-01"), None);
+        assert_eq!(parse_date_key("../../x"), None);
+        assert_eq!(add_days_to_key("2026-12-31", 1).as_deref(), Some("2027-01-01"));
+        assert_eq!(add_days_to_key("2024-03-01", -1).as_deref(), Some("2024-02-29"));
+        assert_eq!(add_days_to_key("2026-12-28", -2).as_deref(), Some("2026-12-26"));
+    }
+
+    #[test]
+    fn date_labels_use_chinese_and_weekdays_are_stable() {
+        assert_eq!(pretty_date("2026-12-28").as_deref(), Some("2026年12月28日"));
+        assert_eq!(weekday_cn("1970-01-01"), Some("周四"));
+        assert_eq!(weekday_cn("2026-12-28"), Some("周一"));
+        assert_eq!(pretty_date("bad"), None);
+        assert_eq!(weekday_cn("2026-02-30"), None);
     }
 }

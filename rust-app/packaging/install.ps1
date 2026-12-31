@@ -60,7 +60,7 @@ if (-not $noRegistry) {
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zhiqian'
     New-Item -Path $key -Force | Out-Null
     Set-ItemProperty -Path $key -Name 'DisplayName' -Value $appTitle
-    Set-ItemProperty -Path $key -Name 'DisplayVersion' -Value '0.2.0'
+    Set-ItemProperty -Path $key -Name 'DisplayVersion' -Value '0.7.0'
     Set-ItemProperty -Path $key -Name 'Publisher' -Value 'Zhiqian'
     Set-ItemProperty -Path $key -Name 'InstallLocation' -Value $InstallDir
     Set-ItemProperty -Path $key -Name 'DisplayIcon' -Value "$exePath,0"

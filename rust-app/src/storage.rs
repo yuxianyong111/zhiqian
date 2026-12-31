@@ -141,6 +141,8 @@ pub struct Settings {
     pub paper_lines: bool,
     /// 呼出纸签的全局快捷键写法，如 `Ctrl+Shift+Space`（v0.5.0 起可自定义）。
     pub hotkey_combo: String,
+    /// 全局快捷键 / 托盘“快速记录”是否直接进入今日速记；关闭后保留旧行为，回到当前便签正文。
+    pub summon_to_today: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +159,7 @@ impl Default for Settings {
             quick_hotkey: true,
             paper_lines: false,
             hotkey_combo: String::from("Ctrl+Shift+Space"),
+            summon_to_today: true,
         }
     }
 }
@@ -221,6 +224,82 @@ impl Storage {
 
     fn trash_root(&self) -> PathBuf {
         self.meta_dir().join("trash")
+    }
+
+    fn daily_root(&self) -> PathBuf {
+        self.meta_dir().join("daily")
+    }
+
+    fn daily_log_path(&self, date_key: &str) -> SResult<PathBuf> {
+        if clock::parse_date_key(date_key).is_none() {
+            return Err(StorageError::msg(
+                "读取工作日志",
+                &self.daily_root(),
+                format!("无效的日期：{date_key}"),
+            ));
+        }
+        Ok(self.daily_root().join(format!("{date_key}.md")))
+    }
+
+    /// One plain Markdown working log per day, under `.zhiqian/daily/` so it
+    /// stays out of the flat notes list while remaining easy to inspect/backup.
+    pub fn read_daily_log(&self, date_key: &str) -> SResult<String> {
+        let path = self.daily_log_path(date_key)?;
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(content),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(StorageError::io("读取工作日志", &path, e)),
+        }
+    }
+
+    pub fn write_daily_log(&self, date_key: &str, content: &str) -> SResult<()> {
+        let path = self.daily_log_path(date_key)?;
+        atomic_write(&path, content.as_bytes())
+    }
+
+    fn inbox_path(&self) -> PathBuf {
+        self.meta_dir().join("inbox.md")
+    }
+
+    fn thinking_path(&self, date_key: &str) -> SResult<PathBuf> {
+        if clock::parse_date_key(date_key).is_none() {
+            return Err(StorageError::msg(
+                "读取思路整理",
+                &self.meta_dir(),
+                format!("无效的日期：{date_key}"),
+            ));
+        }
+        Ok(self.meta_dir().join("thoughts").join(format!("{date_key}.md")))
+    }
+
+    /// 收件箱 is a single long-lived file.
+    pub fn read_inbox(&self) -> SResult<String> {
+        let path = self.inbox_path();
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(content),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(StorageError::io("读取收件箱", &path, e)),
+        }
+    }
+
+    pub fn write_inbox(&self, content: &str) -> SResult<()> {
+        atomic_write(&self.inbox_path(), content.as_bytes())
+    }
+
+    /// 思路整理 lives next to the daily logs but in its own folder, so the two
+    /// sections never mix when the report only reads 今日待办.
+    pub fn read_thoughts(&self, date_key: &str) -> SResult<String> {
+        let path = self.thinking_path(date_key)?;
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(content),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(StorageError::io("读取思路整理", &path, e)),
+        }
+    }
+
+    pub fn write_thoughts(&self, date_key: &str, content: &str) -> SResult<()> {
+        let path = self.thinking_path(date_key)?;
+        atomic_write(&path, content.as_bytes())
     }
 
     fn seed_marker(&self) -> PathBuf {
@@ -1127,12 +1206,13 @@ mod tests {
         assert!(!defaults.minimize_to_tray && !defaults.close_to_tray);
         assert!(defaults.paper_tear, "撕纸动效默认开启");
         assert!(defaults.quick_hotkey, "全局快捷键默认开启");
+        assert!(defaults.summon_to_today, "呼出默认进入今日速记");
         assert!(!defaults.paper_lines, "纸面横线默认关闭，保持纸面干净");
         assert_eq!(defaults.font_px(), 16.0);
         assert_eq!(defaults.line_mul(), 1.95);
         assert_eq!(defaults.content_max_width(), Some(720.0));
 
-        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true, paper_tear: false, quick_hotkey: false, paper_lines: true, hotkey_combo: String::from("Ctrl+Alt+Z") };
+        let mut changed = Settings { theme: 3, font_size: 2, line_height: 0, content_width: 2, show_shortcuts: false, minimize_to_tray: true, close_to_tray: true, paper_tear: false, quick_hotkey: false, paper_lines: true, hotkey_combo: String::from("Ctrl+Alt+Z"), summon_to_today: false };
         storage.save_settings(&changed).unwrap();
         assert_eq!(storage.load_settings(), changed);
 
@@ -1144,6 +1224,7 @@ mod tests {
         assert!(migrated.show_shortcuts);
         assert!(migrated.paper_tear, "旧版 settings.json 没有该字段时默认开启");
         assert!(migrated.quick_hotkey, "旧版 settings.json 没有该字段时默认开启");
+        assert!(migrated.summon_to_today, "旧配置没有该字段时，呼出默认进入今日速记");
         assert!(!migrated.paper_lines, "旧配置没有横线字段时默认关闭");
 
         // Out-of-range tiers from a hand-edited file are clamped, not trusted.
@@ -1493,5 +1574,27 @@ mod tests {
         assert!(storage.safe_path("C:/x.md").is_none());
         assert!(storage.safe_path("a//b.md").is_none());
         assert!(storage.safe_path("a/b.md").is_some());
+    }
+
+    #[test]
+    fn daily_logs_round_trip_under_meta_and_reject_bad_dates() {
+        let vault = TempVault::new();
+        let storage = vault.storage();
+        storage.initialize().unwrap();
+        assert_eq!(storage.read_daily_log("2026-12-28").unwrap(), "", "missing day starts blank");
+        assert!(!storage.daily_root().exists(), "reading does not create directories");
+
+        let content = "# 2026-12-28 工作日志\n\n- 09:08 完成核对\n";
+        storage.write_daily_log("2026-12-28", content).unwrap();
+        assert_eq!(storage.read_daily_log("2026-12-28").unwrap(), content);
+        assert!(vault.root.join(".zhiqian/daily/2026-12-28.md").is_file());
+        assert!(storage.list_notes(&HashMap::new()).is_empty(), "daily logs do not clutter the notes list");
+
+        storage.write_daily_log("2026-12-28", "# 2026-12-28 工作日志\n").unwrap();
+        assert_eq!(storage.read_daily_log("2026-12-28").unwrap(), "# 2026-12-28 工作日志\n");
+        assert!(storage.write_daily_log("../escape", "x").is_err());
+        assert!(storage.write_daily_log("2026-02-30", "x").is_err());
+        assert!(storage.read_daily_log("2026-13-01").is_err());
+        assert!(!vault.root.join(".zhiqian/daily/2026-13-01.md").exists());
     }
 }

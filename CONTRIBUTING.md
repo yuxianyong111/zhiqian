@@ -43,7 +43,7 @@ cargo build --release --offline
 
 ## 测试要求
 
-- `cargo test --offline` 必须全部通过（当前 64 个测试）。
+- `cargo test --offline` 必须全部通过（当前 95 个测试）。
 - 修复 bug 请附带能复现问题的单元测试。
 - 涉及界面/托盘/安装包的改动，请按 `docs/DEVELOPMENT.md` 的“冒烟验证”一节启动隔离实例并截图检查（`ZHIQIAN_TEST_VIEW` 可直接打开设置 / 回收站 / 阅读视图 / 查找条）。
 

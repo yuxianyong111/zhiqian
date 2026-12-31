@@ -8,6 +8,8 @@
 ```
 src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快照 / 回收站 / 设置
               ├─ markdown.rs ─ 块解析 / 搜索 / 列表续写 / 网址粘贴（纯函数，无 UI 依赖）
+              ├─ daily.rs ───── 三栏条目解析/改写、日报 Markdown/纯文本生成（纯函数）
+              ├─ workbench.rs ─ 三栏工作台（收件箱/待办/思路）、收工整理与日报预览（impl App）
               ├─ tray.rs ───── Win32 托盘图标、右键菜单、隐藏消息窗口（独立线程）
               ├─ hotkey.rs ── 全局快捷键 Ctrl+Shift+Space：独立消息线程 + 前台巩固定时器
               ├─ autostart.rs ─ 开机自启：直调 advapi32 读写 HKCU Run 值
@@ -20,6 +22,8 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 | 模块 | 是否依赖 egui | 职责 |
 | --- | --- | --- |
 | `markdown.rs` | 否 | `parse_blocks` 保守块解析；`find_matches` ASCII 大小写不敏感非重叠搜索；`paste_url_into` 网址粘贴；`apply_list_continuation` 列表续写；`format_selection` 编辑工具栏格式化（行前缀切换、多行编号、行内包裹/占位、链接）；字符/字节/行号换算 |
+| `daily.rs` | 否 | 每日工作日志纯逻辑：按行解析 `- [x] HH:MM 文本` / `- [ ]` / `- `；追加、仅改状态或文字且保留其余行；按完成/跟进生成 Markdown 草稿与聊天用编号纯文本 |
+| `workbench.rs` | 是 | 三栏（收件箱/今日待办/思路整理）面板与卡片、悬停转换按钮、日期翻页、收工整理对话框与纯文本预览；调用 `daily` 和 `Storage`，不直接拼文件路径 |
 | `storage.rs` | 否 | `Storage`：笔记列表、读取、创建、原子保存、历史、重命名、回收站、设置、星标（`pins.json`）；`Settings` 持久化与夹紧 |
 | `clock.rs` | 否 | 本地时区换算与时间格式化，免去 chrono 依赖 |
 | `diff.rs` | 否 | 历史对比计算 |
@@ -34,10 +38,15 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
 ```
 <笔记目录>/                       默认 %USERPROFILE%\Documents\纸签笔记
 ├── <标题>.md                     每篇便签一个 UTF-8 Markdown 文件
+├── 工作日报/
+│   └── YYYY-MM-DD 工作日报.md    收工整理生成的普通便签（重复生成自动加序号）
 └── .zhiqian/
     ├── settings.json             Settings
     ├── pins.json                 星标收藏：相对路径数组（[]，不改动 .md）
     ├── initialized               初始化为 v2 的标记
+    ├── inbox.md                  收件箱（长期积压，不显示在普通便签列表）
+    ├── daily/YYYY-MM-DD.md       当天的今日待办（日报只读这里）
+    ├── thoughts/YYYY-MM-DD.md    当天的思路整理（不进日报）
     ├── history/<rel>.d/<ts>.md  保存前对旧内容的快照，最多 HISTORY_LIMIT=20 份
     └── trash/<id>/
         ├── meta.json            TrashMeta { original_rel, file_name, deleted_at }
@@ -57,7 +66,11 @@ src/main.rs ──┬─ storage.rs ── 笔记读写 / 原子写 / 历史快�
   "show_shortcuts": true,
   "minimize_to_tray": false,
   "close_to_tray": false,
-  "paper_tear": true
+  "paper_tear": true,
+  "quick_hotkey": true,
+  "paper_lines": false,
+  "hotkey_combo": "Ctrl+Shift+Space",
+  "summon_to_today": true
 }
 ```
 
@@ -197,9 +210,37 @@ UI 线程可能完全没有消息在跑。此时若只发一个原子标志让 U
 别人新建对话时自己抢焦点属正常行为，不与之对抗。
 
 **UI 侧的收尾。** `App::update` 比对 `hotkey::trigger_seq()`，序号变化说明刚被呼出：
-关掉设置 / 回收站 / 历史 / 查找 / `⋯` 菜单，从阅读态切回编辑态，请求 `editor_body` 焦点，
-目录为空则先建一张“未命名便签”。版本冲突弹窗是唯一例外——那需要人明确选择，呼出不代劳。
+关掉设置 / 回收站 / 历史 / 查找 / `⋯` 菜单。v0.6 起默认（`summon_to_today = true`）进入今日工作台并聚焦
+速记框；关闭该设置时保留旧路径：从阅读态切回编辑态、请求 `editor_body` 焦点，目录为空则先建一张
+“未命名便签”。版本冲突弹窗是唯一例外——那需要人明确选择，呼出不代劳。
 托盘菜单「快速记录」复用同一条路径（托盘线程负责恢复窗口，再置 `QUICK_CAPTURE` 标志）。
+
+## 7.7 三栏工作台与收工整理（v0.7）
+
+- **三个 Markdown 文件，三个语义**：收件箱 `.zhiqian/inbox.md`（长期积压）、今日待办
+  `.zhiqian/daily/YYYY-MM-DD.md`（每天一份）、思路整理 `.zhiqian/thoughts/YYYY-MM-DD.md`（每天一份）。
+  三者都不被 `list_notes` 收录，不会每天多出一张便签卡；用任意编辑器打开即可阅读。
+- **条目格式**：`- [ ] HH:MM 文本`（待办）、`- [x] HH:MM 文本`（完成）、`- HH:MM 文本`（普通一行）。
+  `daily.rs` 的 `parse_items / append_item / set_item_done / set_item_text / take_item` 只改命中的那一行，
+  标题、空行与其余条目逐字保留。
+- **写盘顺序**：所有修改都是「先原子写盘、成功后再改内存」。跨栏移动是两段写：先追加到目标栏，成功后再从
+  源栏删除；第二段失败时条目同时存在两栏（可人工删掉一份），而不是丢失。`App.today_deleted` 保留被删行，
+  6 秒内可原位撤销。
+- **速记路由**：`split_capture_prefix` 识别 `#t/#todo` → 今日待办、`#n/#note` → 思路整理、其余 → 收件箱；
+  时间取本地 `HH:MM`。
+- **三栏界面**：三栏用**显式矩形**摆放（`child.new_child(UiBuilder::max_rect)`），不用 `horizontal_top`——
+  后者遇到右对齐子 UI 会把后续列排到窗口外，并让兄弟列可用宽度变成 0。列高按纸张剩余高度算
+  （`content_rect.bottom() - cursor`），而不是读子 UI 的 `available_height`（会被裁切）。
+  卡片显式设置宽度，因为关闭 auto_shrink 的 `ScrollArea` 会保留原始宽度。
+- **今天的定义**：`sync_today_rollover()` 每帧比对系统日期；`today_following` 为 true 时跨午夜自动载入新一天，
+  手动翻到历史日期时为 false，避免打断补记。`enter_today()` 始终回到真实今天。
+  未勾选的历史待办不会自动搬进今天，需要手动翻回或退回收件箱。
+- **收工整理**：`render_review` 只读今日待办：勾选的进「今日完成」，未勾的进「待跟进 / 明日计划」；
+  收件箱与思路整理不进日报。「复制日报」调 `ctx.copy_text`；「保存为便签」调
+  `Storage::create_note("工作日报", ...)`，同名自动加序号，不覆盖旧稿。
+- **排版跟随**：工作台与收工整理的字号、行距换算自 `Settings::font_px / line_mul`，与编辑器保持一致。
+- **呼出**：全局快捷键/托盘快速记录先关掉挡路浮层；`Settings::summon_to_today` 为 true（默认、旧配置缺字段也如此）
+  时走 `enter_today(true)` 让焦点落在速记框；false 时保留 v0.4 的“回到当前便签正文”路径。
 
 ## 8. 安装包与卸载
 

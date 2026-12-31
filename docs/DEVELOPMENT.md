@@ -20,7 +20,7 @@
 ## 2. 常用命令
 
 ```powershell
-# 运行全部单元测试（64 个）
+# 运行全部单元测试（95 个）
 cd rust-app
 cargo test --offline
 
@@ -46,6 +46,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ## 3. 目录速查
 
 - `rust-app/src/main.rs`：界面、主题、字体、`render_*` 方法、`App::update`、启动入口与 `app_tests` 集成测试。
+- `rust-app/src/daily.rs`：工作日志解析、状态改写、日报 Markdown / 纯文本生成（纯函数测试）。
+- `rust-app/src/workbench.rs`：今日工作台与收工整理界面；速记、状态持久化、日报生成的 App 级逻辑。
 - `rust-app/src/storage.rs`：`Storage` API、`Settings`、所有文件格式与存储测试。
 - `rust-app/src/markdown.rs`：纯函数 Markdown 逻辑与测试，修改时不需要启动界面。
 - `rust-app/src/tray.rs`：Win32 托盘（FFI 结构体布局有单测保护，见 `notify_icon_data_matches_win64_layout`）。

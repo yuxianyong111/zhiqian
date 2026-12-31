@@ -3,6 +3,7 @@
 mod assets;
 mod autostart;
 mod clock;
+mod daily;
 mod diff;
 mod export;
 mod hotkey;
@@ -10,6 +11,7 @@ mod markdown;
 mod single_instance;
 mod storage;
 mod tray;
+mod workbench;
 
 use diff::{changed_count, diff_lines, DiffKind, DiffLine};
 use eframe::egui;
@@ -1333,6 +1335,35 @@ struct App {
     export_all: bool,
     /// 导出失败时的提示
     export_error: Option<String>,
+    // ---------- 今日工作台（v0.6）----------
+    /// 当前主舞台显示今日工作台还是普通便签编辑器。
+    today_view: bool,
+    /// 正在查看的日期 `YYYY-MM-DD`，默认是本地今天。
+    today_key: String,
+    /// 所选日期的完整 Markdown 日志（`.zhiqian/daily/<date>.md`）。
+    today_log: String,
+    /// 正在看真实今天；跨过午夜时自动切到新的一天。手动回看历史时为 false。
+    today_following: bool,
+    /// 最近一条被删除的今日记录，供 6 秒内原地撤销。
+    today_deleted: Option<workbench::DeletedToday>,
+    /// 收件箱 `收件箱.md` 的完整内容（长期积压）。
+    inbox_log: String,
+    /// 当天思路整理 `thoughts/<date>.md` 的完整内容。
+    thoughts_log: String,
+    /// 三栏中正在编辑的 (栏目, 下标)，以及编辑缓冲。
+    today_editing_col: Option<(workbench::Column, usize)>,
+    today_edit_buf: String,
+    today_edit_focus: bool,
+    /// 首页速记框里的草稿。
+    today_capture: String,
+    /// 下一帧把焦点放进速记框。
+    today_focus: bool,
+    /// 收件箱卡片是否处于悬停（决定是否露出转换按钮）。
+    inbox_hovered: Option<usize>,
+    /// 隐藏今日待办里的已完成项。
+    hide_done_tasks: bool,
+    /// 收工整理对话框是否打开。
+    review_open: bool,
 }
 
 /// 呼出后维持前台的时长，与 `hotkey::FOCUS_HOLD` 保持一致。
@@ -1445,6 +1476,34 @@ impl App {
             settings.theme = t;
         }
         let trash_count = storage.list_trash().len();
+        let today_key = clock::local_date_string();
+        let today_log = match storage.read_daily_log(&today_key) {
+            Ok(log) => log,
+            Err(e) => {
+                if init_error.is_none() {
+                    init_error = Some(format!("读取工作日志失败：{e}"));
+                }
+                String::new()
+            }
+        };
+        let inbox_log = match storage.read_inbox() {
+            Ok(log) => log,
+            Err(e) => {
+                if init_error.is_none() {
+                    init_error = Some(format!("读取收件箱失败：{e}"));
+                }
+                String::new()
+            }
+        };
+        let thoughts_log = match storage.read_thoughts(&today_key) {
+            Ok(log) => log,
+            Err(e) => {
+                if init_error.is_none() {
+                    init_error = Some(format!("读取思路整理失败：{e}"));
+                }
+                String::new()
+            }
+        };
         // 星标只保留仍然存在的便签，指向已删除文件的过期星标直接丢弃
         let mut pins = storage.load_pins();
         pins.retain(|p| notes.iter().any(|n| &n.path == p));
@@ -1517,21 +1576,48 @@ impl App {
             export_format: export::ExportFormat::Markdown,
             export_all: false,
             export_error: None,
+            today_view: true,
+            today_key,
+            today_log,
+            today_following: true,
+            today_deleted: None,
+            inbox_log,
+            thoughts_log,
+            today_editing_col: None,
+            today_edit_buf: String::new(),
+            today_edit_focus: false,
+            today_capture: String::new(),
+            today_focus: false,
+            inbox_hovered: None,
+            hide_done_tasks: false,
+            review_open: false,
         };
         // 无干扰截图/冒烟验证用：ZHIQIAN_TEST_VIEW=read|settings|trash|find|rename 启动时直接打开对应界面
         if let Ok(view) = std::env::var("ZHIQIAN_TEST_VIEW") {
             match view.trim() {
-                "read" => app.read_mode = true,
+                "read" => {
+                    app.today_view = false;
+                    app.read_mode = true;
+                }
                 "settings" => app.settings_open = true,
                 "trash" => app.open_trash(),
                 "find" => {
+                    app.today_view = false;
                     app.find_open = true;
                     app.find_query = std::env::var("ZHIQIAN_TEST_QUERY").unwrap_or_else(|_| "数据".into());
                     app.find_pending_scroll = true;
                 }
                 "rename" => {
+                    app.today_view = false;
                     let p = app.current.clone();
                     app.begin_rename(&p);
+                }
+                "today" => {
+                    app.today_view = true;
+                }
+                "review" => {
+                    app.today_view = true;
+                    app.review_open = true;
                 }
                 _ => {}
             }
@@ -1588,7 +1674,7 @@ impl App {
     }
 
     fn open(&mut self, path: &str) {
-        if path == self.current {
+        if !self.today_view && path == self.current {
             return;
         }
         if self.conflict.is_some() || self.dirty_since.is_some() {
@@ -1603,6 +1689,7 @@ impl App {
         }
         if let Some(n) = self.notes.iter().find(|n| n.path == path).cloned() {
             self.activate_note(&n);
+            self.today_view = false;
             self.last_error = None;
         }
     }
@@ -1717,11 +1804,23 @@ impl App {
         self.settings_open = false;
         self.more_open = false;
         self.rename = None;
+        self.export_open = false;
+        self.review_open = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+
+        // 默认：按热键就是“记一句”，直接落到今日工作台的速记框。
+        // 想保留旧习惯（回到当前便签正文）可在设置 → 快捷键里关闭。
+        if self.settings.summon_to_today {
+            self.enter_today(true);
+            self.summon_hold_started = Some(Instant::now());
+            return;
+        }
+
+        self.today_view = false;
         self.read_mode = false;
         if self.current_note().is_none() {
             self.create("未命名便签", None);
         }
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.memory_mut(|m| m.request_focus(Id::new("editor_body")));
         self.editor_focus = true;
         self.summon_hold_started = Some(Instant::now());
@@ -1880,6 +1979,8 @@ impl App {
             Ok(n) => {
                 self.notes.insert(0, n.clone());
                 self.activate_note(&n);
+                self.today_view = false;
+                self.review_open = false;
                 self.last_error = None;
                 self.notify("已新建便签");
             }
@@ -2976,6 +3077,20 @@ impl App {
         });
         ui.add_space(14.0);
 
+        // 今日工作台：固定在侧栏上方的主入口，不随普通便签列表滚动。
+        ui.add_space(2.0);
+        let mut open_today = false;
+        let today_count = daily::parse_items(&self.inbox_log).len();
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            let w = (ui.available_width() - 16.0).max(120.0);
+            open_today = workbench::today_nav_button(ui, w, self.today_view, today_count, t);
+        });
+        if open_today {
+            self.enter_today(true);
+        }
+        ui.add_space(8.0);
+
         // 新建按钮放在左侧栏顶部，操作距离最短；分类已取消，统一新建到笔记根目录
         let mut new_clicked = false;
         ui.horizontal(|ui| {
@@ -2991,9 +3106,10 @@ impl App {
         {
             self.create("未命名便签", None);
         }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // 搜索（覆盖所有便签与当前未保存草稿）；木质手帐用胶囊搜索框 + 放大镜
+        let search_hint = if self.today_view { "搜索普通便签…" } else { "搜索便签内容…" };
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             let w = (ui.available_width() - 16.0).max(120.0);
@@ -3015,7 +3131,7 @@ impl App {
                 child.add(
                     TextEdit::singleline(&mut self.search)
                         .id_source("search_box")
-                        .hint_text("搜索便签内容…")
+                        .hint_text(search_hint)
                         .font(FontId::proportional(11.5))
                         .frame(false)
                         .margin(Margin::ZERO)
@@ -3027,7 +3143,7 @@ impl App {
                     [w, 32.0],
                     TextEdit::singleline(&mut self.search)
                         .id_source("search_box")
-                        .hint_text("搜索便签内容…")
+                        .hint_text(search_hint)
                         .font(FontId::proportional(11.5))
                         .frame(true)
                         .margin(Margin::symmetric(9, 6))
@@ -3104,7 +3220,7 @@ impl App {
                         ui.add_space(8.0);
                         continue;
                     }
-                    let is_current = n.path == current;
+                    let is_current = !self.today_view && n.path == current;
                     let is_pinned = pins.iter().any(|p| p == &n.path);
                     if t.wood {
                         paint_handbook_card(ui.painter(), card_rect, idx, is_current, resp.hovered(), t, noise.as_ref());
@@ -4251,6 +4367,7 @@ impl App {
         let mut new_hotkey: Option<bool> = None;
         let mut new_lines: Option<bool> = None;
         let mut new_combo: Option<hotkey::HotkeyCombo> = None;
+        let mut new_summon_today: Option<bool> = None;
         let mut switch_tab: Option<usize> = None;
         let mut start_record = false;
         let mut stop_record = false;
@@ -4267,6 +4384,7 @@ impl App {
         let cur_hotkey = self.settings.quick_hotkey;
         let cur_lines = self.settings.paper_lines;
         let cur_combo = hotkey::HotkeyCombo::from_setting(&self.settings.hotkey_combo);
+        let cur_summon_today = self.settings.summon_to_today;
         let root_display = self.storage.root().display().to_string();
         let tab = self.settings_tab.min(SETTINGS_TABS.len() - 1);
         let nav_w = 134.0;
@@ -4433,6 +4551,17 @@ impl App {
                                         if v != cur_hotkey {
                                             new_hotkey = Some(v);
                                         }
+                                        ui.add_space(6.0);
+                                        let v = toggle_row(
+                                            ui,
+                                            "呼出后直接进入今日速记",
+                                            "全局快捷键和托盘「快速记录」都把光标放进今日工作台的速记框；关闭则回到当前便签正文",
+                                            cur_summon_today,
+                                            t,
+                                        );
+                                        if v != cur_summon_today {
+                                            new_summon_today = Some(v);
+                                        }
                                         ui.add_space(10.0);
                                         ui.separator();
                                         ui.add_space(8.0);
@@ -4589,6 +4718,10 @@ impl App {
             self.change_settings(|s| s.quick_hotkey = v);
             hotkey::set_enabled(v);
             self.notify(if v { "已开启全局快捷键" } else { "已关闭全局快捷键" });
+        }
+        if let Some(v) = new_summon_today {
+            self.change_settings(|s| s.summon_to_today = v);
+            self.notify(if v { "呼出后将直接进入今日速记" } else { "呼出后将回到当前便签正文" });
         }
         if let Some(v) = new_lines {
             self.change_settings(|s| s.paper_lines = v);
@@ -5683,6 +5816,9 @@ fn paint_read_blocks(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 工作台开着跨过午夜时自动进入新的一天；手动翻看历史日期则不打扰。
+        self.sync_today_rollover();
+
         // 系统关闭（Alt+F4 等）与自绘 × 共用同一条保存拦截；“关闭时最小化到托盘”改为隐藏窗口
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.flush_current().is_ok() {
@@ -5703,7 +5839,9 @@ impl eframe::App for App {
 
         // Esc：依次关闭最上层的查找、重命名、设置、回收站或历史对话框（冲突框必须明确选择，不能用 Esc 跳过）
         if self.conflict.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.find_open {
+            if self.review_open {
+                self.review_open = false;
+            } else if self.find_open {
                 self.close_find();
             } else if self.rename.is_some() {
                 self.rename = None;
@@ -5730,7 +5868,8 @@ impl eframe::App for App {
             || self.history_open
             || self.settings_open
             || self.rename.is_some()
-            || self.trash_open;
+            || self.trash_open
+            || self.review_open;
 
         // 托盘“新建便签”：没有模态框时新建一张并显示窗口
         if tray::take_new_note_request() && !modal_open && self.conflict.is_none() {
@@ -5752,6 +5891,8 @@ impl eframe::App for App {
         if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
             if modal_open {
                 self.notify("请先处理当前对话框");
+            } else if self.today_view {
+                self.notify("今日记录已即时保存");
             } else {
                 self.save_now_explicit();
             }
@@ -5759,14 +5900,20 @@ impl eframe::App for App {
         if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::N)) {
             self.create("未命名便签", None);
         }
-        if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::E)) {
+        if !modal_open && !self.today_view && ctrl && ctx.input(|i| i.key_pressed(Key::E)) {
             self.read_mode = !self.read_mode;
         }
         if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::K)) {
             ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
         }
         if !modal_open && ctrl && ctx.input(|i| i.key_pressed(Key::F)) {
-            self.open_find(ctx);
+            if self.today_view {
+                // 在今日工作台里 Ctrl+F 不打开普通便签的文内查找，
+                // 而是聚焦侧栏的便签搜索（提示文案已明确是“普通便签”）。
+                ctx.memory_mut(|m| m.request_focus(Id::new("search_box")));
+            } else {
+                self.open_find(ctx);
+            }
         }
 
         // 450ms 防抖自动保存；失败后保留 dirty，2 秒后再试
@@ -5841,7 +5988,11 @@ impl eframe::App for App {
             let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_rect).layout(Layout::top_down(Align::LEFT)));
             let mut stage_ui = ui.new_child(egui::UiBuilder::new().max_rect(stage_rect).layout(Layout::top_down(Align::LEFT)));
             self.render_sidebar(ctx, &mut side_ui);
-            self.render_stage(ctx, &mut stage_ui);
+            if self.today_view {
+                self.render_today_stage(ctx, &mut stage_ui);
+            } else {
+                self.render_stage(ctx, &mut stage_ui);
+            }
         });
 
         // 自绘窗口标题栏：右上角三大金刚键 + 置顶（拖拽/双击最大化也在这里统一处理）
@@ -5855,6 +6006,7 @@ impl eframe::App for App {
         self.render_trash(ctx);
         self.render_rename(ctx);
         self.render_history(ctx);
+        self.render_review(ctx);
         self.render_undo_bar(ctx);
 
         if let Some((msg, at)) = &self.toast {
@@ -6539,6 +6691,132 @@ mod app_tests {
     }
 
     #[test]
+    fn workbench_capture_routes_by_prefix_into_three_markdown_files() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        assert!(app.today_view, "启动默认进入工作台");
+        let date = app.today_key.clone();
+
+        app.today_capture = "完成供应商报价核对".into();
+        assert!(app.capture_today_entry());
+        app.today_capture = "#t 整理渠道名单".into();
+        assert!(app.capture_today_entry());
+        app.today_capture = "#n 需求评审要补验收标准".into();
+        assert!(app.capture_today_entry());
+        assert!(app.today_capture.is_empty());
+
+        let inbox = daily::parse_items(&storage.read_inbox().unwrap());
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "完成供应商报价核对");
+        assert!(!inbox[0].done && !inbox[0].checkbox, "inbox lines stay plain notes");
+        let tasks = daily::parse_items(&storage.read_daily_log(&date).unwrap());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "整理渠道名单");
+        assert!(tasks[0].checkbox && !tasks[0].done, "#t becomes an open task");
+        let thoughts = daily::parse_items(&storage.read_thoughts(&date).unwrap());
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0].text, "需求评审要补验收标准");
+        assert_eq!(tasks[0].time.len(), 5, "capture stamps HH:MM");
+        assert!(storage.list_notes(&std::collections::HashMap::new()).iter().all(|n| n.path.ends_with(".md")), "workbench files never join the notes list");
+
+        let reloaded = App::from_storage(&Context::default(), storage.clone());
+        assert_eq!(daily::parse_items(&reloaded.inbox_log).len(), 1, "restart reloads the inbox");
+        assert_eq!(daily::parse_items(&reloaded.today_log).len(), 1);
+        assert_eq!(daily::parse_items(&reloaded.thoughts_log).len(), 1);
+    }
+
+    #[test]
+    fn workbench_moves_items_between_columns_both_ways() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        app.today_capture = "下班去公园".into();
+        assert!(app.capture_today_entry());
+        assert_eq!(daily::parse_items(&app.inbox_log).len(), 1);
+
+        // Inbox -> 今日待办: the item leaves the inbox and becomes an open task.
+        assert!(app.move_item(workbench::Column::Inbox, 0, workbench::Column::Tasks));
+        assert!(daily::parse_items(&app.inbox_log).is_empty());
+        let tasks = daily::parse_items(&app.today_log);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "下班去公园");
+        assert!(tasks[0].checkbox && !tasks[0].done);
+        assert!(storage.read_inbox().unwrap().contains("# 收件箱"));
+
+        // Moving to 思路整理 then back to the inbox keeps exactly one copy.
+        assert!(app.move_item(workbench::Column::Tasks, 0, workbench::Column::Thoughts));
+        assert!(daily::parse_items(&app.today_log).is_empty());
+        assert_eq!(daily::parse_items(&app.thoughts_log)[0].text, "下班去公园");
+        assert!(app.move_item(workbench::Column::Thoughts, 0, workbench::Column::Inbox));
+        let inbox = daily::parse_items(&app.inbox_log);
+        assert_eq!(inbox.len(), 1);
+        assert!(!inbox[0].checkbox, "returning to the inbox restores a plain note line");
+        assert!(daily::parse_items(&app.thoughts_log).is_empty());
+        assert!(app.today_deleted.is_some(), "the move leaves an undoable removal");
+        assert!(app.undo_today_delete());
+        assert_eq!(daily::parse_items(&app.thoughts_log).len(), 1, "undo restores the source line");
+    }
+
+    #[test]
+    fn workbench_tasks_toggle_and_report_only_uses_tasks() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        for text in ["#t 完成报价核对", "#t 整理渠道名单", "随手记在收件箱"] {
+            app.today_capture = text.into();
+            assert!(app.capture_today_entry());
+        }
+        app.today_capture = "#n 评审要补验收标准".into();
+        assert!(app.capture_today_entry());
+        assert!(app.generate_today_report().is_ok(), "open tasks already produce a report");
+        let first_report = app.current.clone();
+        let first = fs::read_to_string(vault.root.join(&first_report)).unwrap();
+        assert!(first.contains("## 待跟进 / 明日计划\n\n- 完成报价核对\n"));
+        assert!(!first.contains("随手记在收件箱"), "inbox rows never enter the report");
+        assert!(!first.contains("评审要补验收标准"), "思路整理 entries never enter the report");
+
+        app.today_view = true;
+        assert!(app.toggle_task(0));
+        let done = daily::parse_items(&storage.read_daily_log(&app.today_key).unwrap());
+        assert!(done[0].done);
+        assert!(app.generate_today_report().is_ok());
+        let second = fs::read_to_string(vault.root.join(&app.current)).unwrap();
+        assert!(second.contains("## 今日完成\n\n- 完成报价核对\n"));
+        assert!(second.contains("## 待跟进 / 明日计划\n\n- 整理渠道名单\n"));
+        assert!(!second.contains("随手记在收件箱"));
+
+        // Unchecking returns the task to 待跟进.
+        app.today_view = true;
+        assert!(app.toggle_task(0));
+        let open = daily::parse_items(&storage.read_daily_log(&app.today_key).unwrap());
+        assert!(!open[0].done);
+    }
+
+    #[test]
+    fn workbench_can_backfill_other_days_without_mixing_them() {
+        let vault = TempVault::new();
+        let (_ctx, mut app, storage) = app_with_vault(&vault);
+        app.today_capture = "#t 今天完成的事".into();
+        assert!(app.capture_today_entry());
+        let today = app.today_key.clone();
+        let yesterday = clock::add_days_to_key(&today, -1).unwrap();
+
+        app.load_today_date(yesterday.clone(), false);
+        assert_eq!(app.today_key, yesterday);
+        assert!(!app.today_following, "browsing yesterday does not auto-roll with midnight");
+        assert!(app.today_log.is_empty());
+        app.today_capture = "#t 补记昨天的一件事".into();
+        assert!(app.capture_today_entry());
+        assert!(storage.read_daily_log(&yesterday).unwrap().contains("补记昨天的一件事"));
+        assert!(!storage.read_daily_log(&today).unwrap().contains("补记昨天的一件事"));
+
+        app.enter_today(true);
+        assert_eq!(app.today_key, today, "sidebar home always returns to the real today");
+        assert!(app.today_following);
+        let tasks = daily::parse_items(&app.today_log);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "今天完成的事");
+    }
+
+    #[test]
     fn pinned_notes_sort_first_in_pin_order_and_survive_rename() {
         let vault = TempVault::new();
         let (_ctx, mut app, storage) = app_with_vault(&vault);
@@ -6613,30 +6891,53 @@ mod app_tests {
     }
 
     #[test]
-    fn summon_clears_dialogs_and_leaves_the_caret_ready() {
+    fn summon_clears_dialogs_and_opens_today_quick_capture_by_default() {
         let vault = TempVault::new();
         let (ctx, mut app, _storage) = app_with_vault(&vault);
-        // 呼出前先进入阅读态并开着设置，模拟“随手翻了下设置就去别的程序了”
+        // 呼出前在普通便签里开着几个浮层，模拟“翻了下设置就去别的程序了”。
+        app.today_view = false;
         app.read_mode = true;
         app.settings_open = true;
         app.more_open = true;
+        app.export_open = true;
 
         app.focus_editor_from_summon(&ctx);
 
         assert!(!app.settings_open, "设置对话框会被关掉，不能挡住正文");
         assert!(!app.more_open);
-        assert!(!app.read_mode, "回到编辑态才能马上写字");
-        assert!(app.editor_focus, "光标应落在正文上");
-        assert!(!app.current.is_empty(), "呼出后一定有可写的便签");
+        assert!(!app.export_open);
+        assert!(app.today_view, "默认呼出到今日工作台");
+        assert!(app.today_focus, "光标应落在今日速记框");
+        assert!(!app.editor_focus, "今日速记和普通便签编辑焦点互斥");
+        assert!(app.review_open == false);
     }
 
     #[test]
-    fn summon_creates_a_note_when_the_folder_is_empty() {
+    fn summon_can_still_return_to_the_current_note_when_preferred() {
+        let vault = TempVault::new();
+        let (ctx, mut app, _storage) = app_with_vault(&vault);
+        app.change_settings(|s| s.summon_to_today = false);
+        app.today_view = true;
+        app.read_mode = true;
+        app.settings_open = true;
+
+        app.focus_editor_from_summon(&ctx);
+
+        assert!(!app.today_view, "旧习惯：呼出后回到当前便签");
+        assert!(!app.read_mode);
+        assert!(app.editor_focus);
+        assert!(!app.today_focus);
+        assert!(!app.current.is_empty());
+    }
+
+    #[test]
+    fn legacy_summon_creates_a_note_when_the_folder_is_empty() {
         let vault = TempVault::new();
         let ctx = Context::default();
         let storage = vault.storage();
         storage.initialize().unwrap();
         let mut app = App::from_storage(&ctx, storage.clone());
+        app.change_settings(|s| s.summon_to_today = false);
         assert!(app.current.is_empty(), "空目录启动时没有当前便签");
 
         app.focus_editor_from_summon(&ctx);
@@ -6644,6 +6945,7 @@ mod app_tests {
         assert!(!app.current.is_empty(), "呼出后直接有一张可写的便签");
         assert!(storage.list_notes(&std::collections::HashMap::new()).iter().any(|n| n.path == app.current));
         assert!(app.editor_focus);
+        assert!(!app.today_view);
     }
 
     #[test]
@@ -6657,5 +6959,6 @@ mod app_tests {
 
         assert!(app.conflict.is_some(), "冲突必须由用户明确选择，弹窗不能被关掉");
         assert!(!app.editor_focus, "有冲突时不抢焦点，避免误改内容");
+        assert!(!app.today_focus);
     }
 }
